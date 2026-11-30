@@ -6,6 +6,7 @@ import {
   ensureSimulationMappings,
 } from './receipt-simulation.service.js';
 import { isSimulationReceipt } from '../utils/receipt-mode.js';
+import * as invoiceChecks from '../repositories/invoice-reconciliation.repository.js';
 import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import * as receipts from '../repositories/receipts.repository.js';
@@ -526,7 +527,11 @@ export async function receiptDetail(id: string) {
       balance = await receiptBalance(draft);
     } catch (cause) {
       if (!(cause instanceof HttpError)) throw cause;
-      balanceIssue = cause.message;
+      balanceIssue = /^(Faktur Penjualan tidak tepat|Faktur Penjualan tidak ditemukan)[.!]?$/i.test(
+        cause.message.trim(),
+      )
+        ? 'Faktur penjualan belum ditemukan pada referensi Accurate yang tersimpan. Buka Faktur Penjualan dan lakukan Sync, lalu periksa kembali sisa tagihan.'
+        : cause.message;
     }
   }
   const records = (await receipts.forInvoice(draft.invoiceId)).filter(
@@ -604,6 +609,7 @@ export async function receiptDetail(id: string) {
     draft: publicDraft(draft),
     receiptNumber: effectiveNumber === pendingReceiptNumber(draft.id) ? null : effectiveNumber,
     invoice: {
+      sourceBatch: (await invoiceChecks.invoiceRow(invoice.id))[0] ?? null,
       number: source?.targetNumber ?? invoice.number,
       customer: invoice.customer,
       total: invoice.total,

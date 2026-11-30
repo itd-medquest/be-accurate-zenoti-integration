@@ -53,6 +53,7 @@ export async function overview(query: ImportOverviewQuery) {
           when b.status = 'PREVIEW' and r.status <> 'DUPLICATE' then 'draft'
           when i.sync_status = 'LOCAL_ONLY' then 'redeem'
           when i.sync_status = 'LOCAL_ONLY_CONSULTATION' then 'local'
+          when d.status = 'SUCCEEDED' and c.status in ('MISSING', 'RELINK_REQUIRED', 'DIFFERENT', 'HELD', 'ERROR') then 'failed'
           when d.status = 'SUCCEEDED' and d.target_id is not null and d.target_number is not null then 'sent'
           when i.sync_status in ('FAILED', 'NEEDS_REVIEW') then 'failed'
           when d.invoice_id is not null and i.sync_status in ('PENDING', 'PROCESSING') then 'processing'
@@ -63,6 +64,7 @@ export async function overview(query: ImportOverviewQuery) {
       join import_rows r on r.batch_id = b.id and r.status <> 'DELETED'
       left join invoices i on i.id = coalesce(r.invoice_id, r.duplicate_invoice_id)
       left join accurate_deliveries d on d.invoice_id = i.id
+      left join accurate_invoice_checks c on c.invoice_id = i.id
     ), reference_ranks as (
       select batch_id, reference, row_number() over (partition by batch_id order by reference) as position
       from (select distinct batch_id, reference from classified) refs

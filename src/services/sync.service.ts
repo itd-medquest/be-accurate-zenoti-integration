@@ -16,6 +16,8 @@ import * as accurateRepository from '../repositories/accurate.repository.js';
 import { deliverInvoice } from './accurate-delivery.service.js';
 import { accurateConnection } from './accurate-connection.service.js';
 import { chargeableItems, isFullRedemption, isLocalOnlyInvoice } from '../utils/redemption.js';
+import * as invoiceChecks from '../repositories/invoice-reconciliation.repository.js';
+import { deliveryFingerprint } from '../utils/invoice-reconciliation.js';
 export async function enqueue(invoiceId: string, actorId: string) {
   return withTransaction((tx) => enqueueWithTransaction(tx, invoiceId, actorId));
 }
@@ -108,6 +110,21 @@ export async function processOne() {
           { status: 'SUCCEEDED', targetId: target.id, targetNumber: target.number },
           tx,
         );
+        const check = await invoiceChecks.find(invoice.id, tx);
+        const savedDelivery = check && (await accurateRepository.delivery(invoice.id, tx));
+        if (check && savedDelivery)
+          await invoiceChecks.save(
+            {
+              ...check,
+              status: 'MATCHED',
+              target,
+              fingerprint: deliveryFingerprint(savedDelivery),
+              message: 'Faktur tersimpan dan terverifikasi di Accurate.',
+              version: check.version + 1,
+              checkedAt: new Date(),
+            },
+            tx,
+          );
         await invoiceSyncsRepository.upsertTarget(
           {
             id: randomUUID(),
