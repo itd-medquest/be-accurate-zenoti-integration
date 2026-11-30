@@ -209,7 +209,7 @@ async function lockOperation(row: Receipt, actorId: string, tx: DbExecutor) {
 async function recheck(
   row: Receipt,
   tx: DbExecutor,
-  prepared: { connectionId: string; fingerprint: string },
+  prepared: { connectionId: string; fingerprint: string; verification: ReceiptVerification },
 ) {
   const snapshot = await accurateConnection(tx, row.branchId);
   await connections.lockById(snapshot.id, tx);
@@ -222,6 +222,11 @@ async function recheck(
   if (!connection.enabled || connection.mode !== 'live')
     throw new HttpError(409, 'Koneksi aktual Accurate dinonaktifkan.');
   const currentSource = await draftSource(row, tx);
+  if (currentSource.source.targetId !== prepared.verification.invoiceId)
+    throw new HttpError(
+      409,
+      'Referensi faktur diperbarui setelah pemeriksaan. Periksa kembali sisa tagihan sebelum mengirim.',
+    );
   const method = receiptMethods.find((value) => value === row.method);
   if (!method) throw new HttpError(422, 'Metode penerimaan belum tersedia.');
   const amounts = await allocationAmounts(

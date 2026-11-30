@@ -1,5 +1,10 @@
 import { Router } from 'express';
 import * as imports from '../controllers/imports.controller.js';
+import * as invoiceSync from '../controllers/invoice-reconciliation.controller.js';
+import {
+  invoiceSyncCheckInput,
+  invoiceSyncResolveInput,
+} from '../validations/invoice-reconciliation.validation.js';
 import { overview } from '../controllers/import-overview.controller.js';
 import { importOverviewQuerySchema } from '../validations/import-overview.validation.js';
 import { reserveImportSlot, uploadInvoiceFiles } from '../middlewares/upload.js';
@@ -33,6 +38,16 @@ importsRouter.get('/overview', validate({ query: importOverviewQuerySchema }), o
 importsRouter.get('/', validate({ query: listQuerySchema }), imports.list);
 importsRouter.post('/', uploadInvoiceFiles, validate({ body: uploadBodySchema }), imports.create);
 importsRouter.get('/:id', validate({ params: idParamsSchema }), imports.detail);
+importsRouter.post(
+  '/:id/rows/:rowId/accurate-sync',
+  validate({ params: rowParamsSchema, body: invoiceSyncCheckInput }),
+  invoiceSync.check,
+);
+importsRouter.post(
+  '/:id/rows/:rowId/accurate-sync/resolve',
+  validate({ params: rowParamsSchema, body: invoiceSyncResolveInput }),
+  invoiceSync.resolve,
+);
 importsRouter.post(
   '/:id/files/:fileId/reparse',
   validate({ params: fileParamsSchema, body: reparseBodySchema }),

@@ -29,6 +29,13 @@
       "when": 1795661552339,
       "tag": "0003_configurable_receipt_rates",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "5",
+      "when": 1795687624792,
+      "tag": "0004_clammy_sasquatch",
+      "breakpoints": true
     }
   ]
 }

@@ -422,6 +422,8 @@ export class AccurateClient {
       'GET',
     );
     const row = object(response.d ?? response.r);
+    if (identifier(row.id) && identifier(row.id) !== id)
+      throw new HttpError(422, 'ID faktur hasil pembacaan Accurate tidak cocok.');
     const customer = object(row.customer),
       branch = object(row.branch),
       currency = object(row.currency);

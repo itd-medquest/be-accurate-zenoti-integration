@@ -13,6 +13,8 @@ Redeemed items and complimentary Consultation services are not sent to Accurate.
 
 ### Sales Receipts
 
+Submitted live invoice batches support per-invoice and bulk checks against Accurate. Missing invoices can be explicitly resubmitted; matching invoices recreated manually can be reconnected to their new internal IDs after confirmation, while prior delivery snapshots and existing unattempted receipt drafts are retained. See [Accurate invoice Sync and recovery](docs/accurate-invoice-sync.md), including the required additive MySQL migration `0004_clammy_sasquatch.sql`.
+
 Payments from invoices with verified Accurate Sales Invoices can be reviewed, saved as drafts, and submitted after Finance confirmation. Settings provides cash/bank and expense account mappings and configurable default rates for each company, bank, and payment method. Initial BCA/BNI defaults are credit card 2%, debit 1.8%, QRIS 0.7%, and direct bank transfer 0%. Finance can override a draft receipt's rate without changing Settings; successful receipts retain their stored rates. Fractional fees are always rounded up. The receipt queue checks the latest balance and verifies results without repeating invoice delivery. Uncertain delivery results are reconciled through vendor reads. See the [receipt workflow, API contract, and UAT limitations](docs/sales-receipts.md).
 
 ### Creating Accurate Customers

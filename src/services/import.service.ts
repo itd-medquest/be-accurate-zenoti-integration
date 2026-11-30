@@ -30,6 +30,8 @@ import { parseExcel } from '../utils/parsers/excel.js';
 import { parsePdf } from '../utils/parsers/pdf.js';
 import { enqueueWithTransaction } from './sync.service.js';
 import * as accurateRepository from '../repositories/accurate.repository.js';
+import * as invoiceChecks from '../repositories/invoice-reconciliation.repository.js';
+import { deliveryFingerprint } from '../utils/invoice-reconciliation.js';
 import { accurateConnection } from './accurate-connection.service.js';
 import {
   buildAccuratePayload,
@@ -381,6 +383,10 @@ export async function getImport(id: string) {
         status = 'REVIEW';
       duplicateInvoiceId = existing.id;
     }
+    const delivery = row.invoiceId ? await accurateRepository.delivery(row.invoiceId) : undefined;
+    const check = row.invoiceId ? await invoiceChecks.find(row.invoiceId) : undefined;
+    const currentCheck =
+      delivery && check?.fingerprint === deliveryFingerprint(delivery) ? check : undefined;
     preview.push({
       ...row,
       exceptionReview: exceptionReview(row.candidate),
@@ -394,6 +400,22 @@ export async function getImport(id: string) {
       ],
       syncStatus: row.invoiceId ? existing?.syncStatus : null,
       syncError: row.invoiceId ? existing?.error : null,
+      accurateSync: currentCheck
+        ? {
+            status: currentCheck.status,
+            message: currentCheck.message,
+            version: currentCheck.version,
+            checkedAt: currentCheck.checkedAt,
+            targetId: currentCheck.target?.id ?? null,
+            canRelink:
+              delivery?.status === 'SUCCEEDED' && currentCheck.status === 'RELINK_REQUIRED',
+            canResubmit: delivery?.status === 'SUCCEEDED' && currentCheck.status === 'MISSING',
+          }
+        : null,
+      canSyncAccurate:
+        delivery?.status === 'SUCCEEDED' &&
+        !!delivery.targetId &&
+        existing?.syncStatus === 'SYNCED',
       delivery: row.invoiceId
         ? await accurateRepository.delivery(row.invoiceId).then((delivery) =>
             delivery
@@ -1072,7 +1094,10 @@ export async function correctImportItem(
       input.discountAmount === undefined &&
       (input.quantity !== original.quantity || input.unitPrice !== original.unitPrice)
     )
-      throw new HttpError(422, 'Isi diskon persen atau nominal secara eksplisit ketika qty atau harga diubah.');
+      throw new HttpError(
+        422,
+        'Isi diskon persen atau nominal secara eksplisit ketika qty atau harga diubah.',
+      );
     const calculation = calculateItemCorrection(original, input);
     if (!calculation)
       throw new HttpError(
