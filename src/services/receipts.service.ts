@@ -6,6 +6,7 @@ import {
   ensureSimulationMappings,
 } from './receipt-simulation.service.js';
 import { isSimulationReceipt } from '../utils/receipt-mode.js';
+import { simulationDeletionState } from './simulation-deletion.service.js';
 import * as invoiceChecks from '../repositories/invoice-reconciliation.repository.js';
 import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
@@ -53,11 +54,12 @@ import {
 const day = (value: string) =>
   new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jakarta' }).format(new Date(value));
 
-export async function receiptOverview(filters: z.infer<typeof receiptFilters>) {
+/** Shared read-only projection used by receipt history and dashboard metrics. */
+export async function receiptOverviewRows(context?: DbExecutor) {
   const [sources, saved, companies] = await Promise.all([
-    receipts.sources(),
-    receipts.list(),
-    branches.list(),
+    receipts.sources(context),
+    receipts.list(context),
+    branches.list(context),
   ]);
   type Row = {
     mode: 'simulation' | 'live';
@@ -213,6 +215,11 @@ export async function receiptOverview(filters: z.infer<typeof receiptFilters>) {
       error,
     });
   }
+  return rows;
+}
+
+export async function receiptOverview(filters: z.infer<typeof receiptFilters>) {
+  const rows = await receiptOverviewRows();
   const entries = rows.filter((row) => {
     const date = row.draft?.paymentDate || day(row.paidAt);
     const search = filters.search.toLocaleLowerCase('id');
@@ -247,7 +254,10 @@ export async function receiptOverview(filters: z.infer<typeof receiptFilters>) {
   const total = filtered.length;
   const page = Math.min(filters.page, Math.max(1, Math.ceil(total / filters.pageSize)));
   return {
-    items: filtered.slice((page - 1) * filters.pageSize, page * filters.pageSize),
+    items: await Promise.all(filtered.slice((page - 1) * filters.pageSize, page * filters.pageSize).map(async (row) => ({
+      ...row,
+      simulationDeletion: row.mode === 'simulation' ? await simulationDeletionState(row.invoiceId) : null,
+    }))),
     total,
     page,
     pageSize: filters.pageSize,

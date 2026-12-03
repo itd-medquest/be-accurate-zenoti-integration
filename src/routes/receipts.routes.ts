@@ -1,5 +1,10 @@
 import { Router } from 'express';
 import * as receipts from '../controllers/receipts.controller.js';
+import { removeReceipt } from '../controllers/simulation-deletion.controller.js';
+import {
+  simulationDeleteInput,
+  simulationInvoiceParams,
+} from '../validations/simulation-deletion.validation.js';
 import { admin, operate } from '../middlewares/authorize.js';
 import { validate } from '../middlewares/validate.js';
 import { companyScopeQuery } from '../validations/companies.validation.js';
@@ -17,6 +22,12 @@ import {
 } from '../validations/receipts.validation.js';
 
 export const receiptsRouter = Router();
+receiptsRouter.delete(
+  '/simulations/:invoiceId',
+  operate,
+  validate({ params: simulationInvoiceParams, body: simulationDeleteInput }),
+  removeReceipt,
+);
 receiptsRouter.get(
   '/reference',
   operate,

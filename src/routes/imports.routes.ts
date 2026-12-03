@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import * as imports from '../controllers/imports.controller.js';
 import * as invoiceSync from '../controllers/invoice-reconciliation.controller.js';
+import * as simulationDeletion from '../controllers/simulation-deletion.controller.js';
+import { importSimulationDeleteInput } from '../validations/simulation-deletion.validation.js';
 import {
   invoiceSyncCheckInput,
   invoiceSyncResolveInput,
@@ -38,6 +40,11 @@ importsRouter.get('/overview', validate({ query: importOverviewQuerySchema }), o
 importsRouter.get('/', validate({ query: listQuerySchema }), imports.list);
 importsRouter.post('/', uploadInvoiceFiles, validate({ body: uploadBodySchema }), imports.create);
 importsRouter.get('/:id', validate({ params: idParamsSchema }), imports.detail);
+importsRouter.delete(
+  '/:id/rows/:rowId/simulation',
+  validate({ params: rowParamsSchema, body: importSimulationDeleteInput }),
+  simulationDeletion.removeInvoice,
+);
 importsRouter.post(
   '/:id/rows/:rowId/accurate-sync',
   validate({ params: rowParamsSchema, body: invoiceSyncCheckInput }),

@@ -19,6 +19,11 @@ const delivery = await import('../src/services/receipt-delivery.service.js');
 const sync = await import('../src/services/sync.service.js');
 const { encrypt } = await import('../src/utils/encryption.js');
 const { companyConnectionId } = await import('../src/utils/company-connection.js');
+const deletion = await import('../src/services/simulation-deletion.service.js');
+const receiptRepository = await import('../src/repositories/receipts.repository.js');
+const { emptyCandidate } = await import('../src/utils/import-validation.js');
+const { simulationInvoiceParams, simulationDeleteInput } =
+  await import('../src/validations/simulation-deletion.validation.js');
 const nativeFetch = globalThis.fetch;
 let externalCalls = 0;
 globalThis.fetch = async () => {
@@ -509,4 +514,197 @@ test('a nonzero transfer rate requires an expense account and is allocated separ
   assert.equal(completed.draft.feeAmount, 90);
   assert.equal(completed.draft.netAmount, 8910);
   assert.equal(externalCalls, 0);
+});
+
+async function deletionToken(invoiceId: string) {
+  const state = await deletion.simulationDeletionState(invoiceId);
+  assert.equal(state.allowed, true);
+  assert.ok(state.token);
+  return state.token;
+}
+
+test('simulation deletion accepts legacy seed IDs but requires an exact confirmation token', () => {
+  assert.equal(simulationInvoiceParams.parse({ invoiceId: 'invoice-1' }).invoiceId, 'invoice-1');
+  assert.equal(simulationDeleteInput.safeParse({ token: 'yes' }).success, false);
+  assert.equal(
+    simulationDeleteInput.safeParse({ token: 'a'.repeat(64), force: true }).success,
+    false,
+  );
+});
+
+test('deleting an unreviewed simulation removes its projected receipt and does not recreate it on refresh', async () => {
+  const f = await fixture();
+  await db.delete(schema.accurateReceipts).where(eq(schema.accurateReceipts.id, f.draft.id));
+  const before = await receipt.receiptOverview({ ...filters, branch: f.branchId });
+  const key = before.items[0].sourceKey;
+  assert.equal(before.items[0].simulationDeletion?.allowed, true);
+  const token = await deletionToken(f.invoiceId);
+  await deletion.deleteSimulation({ invoiceId: f.invoiceId, token, actorId });
+  await deletion.deleteSimulation({ invoiceId: f.invoiceId, token, actorId });
+  for (let count = 0; count < 2; count++)
+    assert.equal((await receipt.receiptOverview({ ...filters, branch: f.branchId })).total, 0);
+  await assert.rejects(receipt.prepareReceipt(f.invoiceId, key, actorId), { status: 422 });
+  assert.ok(await db.query.invoices.findFirst({ where: eq(schema.invoices.id, f.invoiceId) }));
+  assert.equal(
+    (
+      await db
+        .select()
+        .from(schema.invoiceSyncs)
+        .where(eq(schema.invoiceSyncs.invoiceId, f.invoiceId))
+    ).length,
+    1,
+  );
+  const audit = await db
+    .select()
+    .from(schema.auditLogs)
+    .where(eq(schema.auditLogs.entityId, f.invoiceId));
+  assert.equal(audit.filter((row) => row.action === 'receipt.simulation.delete').length, 1);
+  assert.equal(externalCalls, 0);
+});
+
+test('deleting a completed simulation hides every payment stage while retaining financial history and source', async () => {
+  const f = await fixture(true);
+  await finish(await save(f));
+  const token = await deletionToken(f.invoiceId);
+  await deletion.deleteSimulation({ invoiceId: f.invoiceId, token, actorId });
+  assert.equal((await receipt.receiptOverview({ ...filters, branch: f.branchId })).total, 0);
+  assert.equal(await receiptRepository.find(f.draft.id), undefined);
+  await assert.rejects(receipt.receiptDetail(f.draft.id), { status: 404 });
+  assert.equal(
+    (
+      await db
+        .select()
+        .from(schema.accurateReceipts)
+        .where(eq(schema.accurateReceipts.invoiceId, f.invoiceId))
+    ).length,
+    1,
+  );
+  assert.equal(externalCalls, 0);
+});
+
+test('stale confirmation, unauthorized operators, and queued simulations cannot delete data', async () => {
+  const f = await fixture();
+  const token = await deletionToken(f.invoiceId);
+  await assert.rejects(
+    deletion.deleteSimulation({ invoiceId: f.invoiceId, token, actorId: 'missing-actor' }),
+    { status: 403 },
+  );
+  await save(f);
+  await assert.rejects(deletion.deleteSimulation({ invoiceId: f.invoiceId, token, actorId }), {
+    status: 409,
+  });
+  await db
+    .update(schema.accurateReceipts)
+    .set({ status: 'QUEUED' })
+    .where(eq(schema.accurateReceipts.id, f.draft.id));
+  assert.equal((await deletion.simulationDeletionState(f.invoiceId)).allowed, false);
+  await assert.rejects(deletion.deleteSimulation({ invoiceId: f.invoiceId, token, actorId }), {
+    status: 409,
+  });
+  assert.equal((await receipt.receiptOverview({ ...filters, branch: f.branchId })).total, 1);
+});
+
+test('live receipt evidence and active invoice jobs prevent deletion regardless of document wording', async () => {
+  const f = await fixture();
+  const token = await deletionToken(f.invoiceId);
+  await db
+    .update(schema.accurateReceipts)
+    .set({ databaseId: 'actual-db', number: 'DRAFT-ZNT-2026-10482' })
+    .where(eq(schema.accurateReceipts.id, f.draft.id));
+  assert.equal((await deletion.simulationDeletionState(f.invoiceId)).allowed, false);
+  await assert.rejects(deletion.deleteSimulation({ invoiceId: f.invoiceId, token, actorId }), {
+    status: 409,
+  });
+  const other = await fixture();
+  await db
+    .insert(schema.jobs)
+    .values({ id: randomUUID(), invoiceId: other.invoiceId, status: 'RUNNING', actorId });
+  assert.equal((await deletion.simulationDeletionState(other.invoiceId)).allowed, false);
+});
+
+test('historical actual deliveries protect an invoice even when a simulation also exists', async () => {
+  const f = await fixture();
+  const token = await deletionToken(f.invoiceId);
+  await db
+    .insert(schema.accurateDeliveryArchives)
+    .values({
+      id: randomUUID(),
+      invoiceId: f.invoiceId,
+      generation: 0,
+      snapshot: {},
+      actorId,
+      reason: 'MISSING',
+    });
+  assert.equal((await deletion.simulationDeletionState(f.invoiceId)).allowed, false);
+  await assert.rejects(deletion.deleteSimulation({ invoiceId: f.invoiceId, token, actorId }), {
+    status: 409,
+  });
+});
+
+test('invoice deletion uses the batch version, hides its receipt, and retains uploaded sources', async () => {
+  const f = await fixture();
+  const batchId = randomUUID(),
+    fileId = randomUUID(),
+    rowId = randomUUID();
+  await db
+    .insert(schema.importBatches)
+    .values({ id: batchId, branchId: f.branchId, uploaderId: actorId, status: 'SUBMITTED' });
+  await db
+    .insert(schema.importFiles)
+    .values({
+      id: fileId,
+      batchId,
+      name: 'source.pdf',
+      storedName: 'unchanged-source.pdf',
+      hash: 'test-hash',
+      size: 1,
+      format: 'PDF',
+    });
+  await db
+    .insert(schema.importRows)
+    .values({
+      id: rowId,
+      batchId,
+      fileId,
+      position: 1,
+      candidate: emptyCandidate('PDF'),
+      status: 'SAVED',
+      invoiceId: f.invoiceId,
+    });
+  const token = await deletionToken(f.invoiceId);
+  await assert.rejects(deletion.deleteImportSimulation(batchId, rowId, 2, token, actorId), {
+    status: 409,
+  });
+  assert.equal(
+    (await db.query.importRows.findFirst({ where: eq(schema.importRows.id, rowId) }))?.status,
+    'SAVED',
+  );
+  await deletion.deleteImportSimulation(batchId, rowId, 1, token, actorId);
+  assert.equal(
+    (await db.query.importRows.findFirst({ where: eq(schema.importRows.id, rowId) }))?.status,
+    'DELETED',
+  );
+  const batch = await db.query.importBatches.findFirst({
+    where: eq(schema.importBatches.id, batchId),
+  });
+  assert.equal(batch?.status, 'DELETED');
+  assert.equal(batch?.version, 2);
+  assert.ok(await db.query.importFiles.findFirst({ where: eq(schema.importFiles.id, fileId) }));
+  assert.equal((await receipt.receiptOverview({ ...filters, branch: f.branchId })).total, 0);
+  assert.equal(externalCalls, 0);
+});
+
+test('archiving a simulation does not hide a subsequently verified actual receipt on the same invoice', async () => {
+  const f = await fixture();
+  await deletion.deleteSimulation({
+    invoiceId: f.invoiceId,
+    token: await deletionToken(f.invoiceId),
+    actorId,
+  });
+  await db
+    .update(schema.accurateReceipts)
+    .set({ databaseId: 'actual-db' })
+    .where(eq(schema.accurateReceipts.id, f.draft.id));
+  assert.ok(await receiptRepository.find(f.draft.id));
+  assert.equal((await receipt.receiptOverview({ ...filters, branch: f.branchId })).total, 1);
 });

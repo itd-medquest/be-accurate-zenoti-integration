@@ -73,6 +73,18 @@ test('company management requires an admin and enforces typed confirmation on de
   assert.equal((await request(`/companies/${company.id}`, 'super_admin', 'DELETE', { confirmationName: company.name })).status, 200);
 });
 
+test('simulation deletion endpoints require Finance access and strict confirmation payloads', async () => {
+  for (const endpoint of ['/receipts/simulations/invoice-1', '/imports/missing/rows/missing/simulation']) {
+    assert.equal((await request(endpoint, undefined, 'DELETE', {})).status, 401);
+    assert.equal((await request(endpoint, 'viewer', 'DELETE', {})).status, 403);
+    assert.equal((await request(endpoint, 'finance', 'DELETE', {})).status, 400);
+    const input = { token: 'a'.repeat(64), ...(endpoint.startsWith('/imports') ? { version: 1 } : {}) };
+    assert.equal((await request(endpoint, 'finance', 'DELETE', { ...input, force: true })).status, 400);
+  }
+  assert.equal((await request('/receipts/simulations/missing-invoice', 'finance', 'DELETE', { token: 'a'.repeat(64) })).status, 404);
+  assert.equal((await request('/imports/missing/rows/missing/simulation', 'finance', 'DELETE', { token: 'a'.repeat(64), version: 1 })).status, 404);
+});
+
 test('audit overview requires an admin session and validates pagination without changing the legacy endpoint', async () => {
   assert.equal((await request('/audit/overview')).status, 401);
   assert.equal((await request('/audit/overview', 'viewer')).status, 403);
@@ -325,11 +337,12 @@ test('repeated fetch does not duplicate invoices or overwrite corrected mappings
     ),
   );
 });
-test('dashboard uses consistent invoice denominator and branch filters', async () => {
+test('dashboard excludes unrelated demo invoices and retains branch filters', async () => {
   const response = await request('/dashboard', 'viewer');
   const data = await response.json();
-  assert.equal(data.summary.total, 36);
-  assert.equal(data.rate, Math.round((data.summary.synced / 36) * 1000) / 10);
+  assert.equal(data.summary.total, 0);
+  assert.equal(data.rate, 0);
+  assert.equal(data.health.completed, 0);
   assert.equal(
     (await (await request('/dashboard?branch=missing', 'viewer')).json()).summary.total,
     0,
@@ -2139,6 +2152,14 @@ test('uploaded simulated invoices continue through receipt review with a disable
     assert.equal(completed.draft.mode, 'simulation');
     assert.equal(completed.settlement.invoiceRemaining, 0);
     assert.equal((await db.select().from(schema.accurateDeliveries).where(eq(schema.accurateDeliveries.invoiceId, invoice.id))).length, 0);
+    assert.equal(vendorCalls, 0);
+    const updated = await receiptsService.receiptOverview({ search: invoice.number, branch: invoice.branchId, status: '', page: 1, pageSize: 25 });
+    const deleteToken = updated.items[0].simulationDeletion?.token;
+    assert.ok(deleteToken);
+    const removed = await request('/receipts/simulations/' + invoice.id, 'finance', 'DELETE', { token: deleteToken });
+    assert.equal(removed.status, 200, await removed.clone().text());
+    assert.equal((await request('/receipts/' + draftIdentity.id, 'finance')).status, 404);
+    assert.equal((await receiptsService.receiptOverview({ search: invoice.number, branch: invoice.branchId, status: '', page: 1, pageSize: 25 })).total, 0);
     assert.equal(vendorCalls, 0);
   } finally {
     globalThis.fetch = oldFetch;

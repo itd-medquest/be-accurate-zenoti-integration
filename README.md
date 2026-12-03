@@ -165,3 +165,5 @@ Create a branch for each change, include migrations when needed, run `npm run ty
 Package Benefit extraction, nominal/percentage discount requests, and audited review exceptions are documented in the [package review guide](docs/package-benefit-review.md).
 
 Multiple payments and partial bank settlements, including the required additive MySQL migration, are documented in the [partial receipts guide](docs/partial-receipts.md).
+
+Combined dashboard counts and integration health are documented in the [dashboard metrics guide](docs/dashboard-metrics.md).

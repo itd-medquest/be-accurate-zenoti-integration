@@ -25,6 +25,7 @@ import { storageRoot } from '../config/storage.js';
 import type { importFiles } from '../db/schema/index.js';
 import type { ImportCandidate } from '../types/import.types.js';
 import { HttpError } from '../utils/http-error.js';
+import { simulationDeletionState } from './simulation-deletion.service.js';
 import { candidateErrors, candidateHash, emptyCandidate } from '../utils/import-validation.js';
 import { parseExcel } from '../utils/parsers/excel.js';
 import { parsePdf } from '../utils/parsers/pdf.js';
@@ -389,6 +390,7 @@ export async function getImport(id: string) {
       delivery && check?.fingerprint === deliveryFingerprint(delivery) ? check : undefined;
     preview.push({
       ...row,
+      simulationDeletion: row.invoiceId && !delivery ? await simulationDeletionState(row.invoiceId) : null,
       exceptionReview: exceptionReview(row.candidate),
       status,
       duplicateInvoiceId,

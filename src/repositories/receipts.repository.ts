@@ -12,6 +12,7 @@ import {
 import type { DbExecutor } from './unit-of-work.repository.js';
 import { isDuplicateEntry } from './mysql-errors.js';
 import { simulationReceiptDatabase } from '../utils/receipt-mode.js';
+import { visibleReceipt, visibleSimulationSource } from './simulation-deletion.repository.js';
 
 export function sourceCandidates(invoiceId: string, context: DbExecutor = db) {
   return context
@@ -80,7 +81,13 @@ export async function sources(context: DbExecutor = db) {
       ),
     )
     .leftJoin(accurateDeliveries, eq(accurateDeliveries.invoiceId, invoices.id))
-    .where(and(isNull(accurateDeliveries.invoiceId), eq(invoices.syncStatus, 'SYNCED')))
+    .where(
+      and(
+        isNull(accurateDeliveries.invoiceId),
+        eq(invoices.syncStatus, 'SYNCED'),
+        visibleSimulationSource,
+      ),
+    )
     .orderBy(desc(invoices.date));
   return [
     ...live.map((row) => ({ ...row, mode: 'live' as const })),
@@ -160,9 +167,16 @@ export const list = (context: DbExecutor = db) =>
     })
     .from(accurateReceipts)
     .innerJoin(invoices, eq(invoices.id, accurateReceipts.invoiceId))
+    .where(visibleReceipt)
     .orderBy(desc(accurateReceipts.createdAt));
-export const find = (id: string, context: DbExecutor = db) =>
-  context.query.accurateReceipts.findFirst({ where: eq(accurateReceipts.id, id) });
+export async function find(id: string, context: DbExecutor = db) {
+  const [row] = await context
+    .select()
+    .from(accurateReceipts)
+    .where(and(eq(accurateReceipts.id, id), visibleReceipt))
+    .limit(1);
+  return row;
+}
 export function forInvoice(invoiceId: string, context: DbExecutor = db) {
   return context
     .select()
