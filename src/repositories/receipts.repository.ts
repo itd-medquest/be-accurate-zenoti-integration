@@ -140,8 +140,7 @@ export function unresolved(invoiceId: string, exceptId: string, context: DbExecu
           and(eq(accurateReceipts.status, 'NEEDS_REVIEW'), isNotNull(accurateReceipts.attemptedAt)),
         ),
       ),
-    )
-    .limit(1);
+    );
 }
 export function stale(context: DbExecutor = db) {
   return context

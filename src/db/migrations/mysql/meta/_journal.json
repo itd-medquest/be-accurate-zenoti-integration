@@ -36,6 +36,13 @@
       "when": 1795687624792,
       "tag": "0004_clammy_sasquatch",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "5",
+      "when": 1796358091663,
+      "tag": "0005_receipt_sync_recovery",
+      "breakpoints": true
     }
   ]
 }

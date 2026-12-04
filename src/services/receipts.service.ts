@@ -7,6 +7,13 @@ import {
 } from './receipt-simulation.service.js';
 import { isSimulationReceipt } from '../utils/receipt-mode.js';
 import { simulationDeletionState } from './simulation-deletion.service.js';
+import * as receiptChecks from '../repositories/receipt-reconciliation.repository.js';
+import {
+  canSyncReceipt,
+  currentReceiptCheck,
+  missingReceiptIds,
+  publicReceiptCheck,
+} from '../utils/receipt-reconciliation.js';
 import * as invoiceChecks from '../repositories/invoice-reconciliation.repository.js';
 import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
@@ -56,10 +63,11 @@ const day = (value: string) =>
 
 /** Shared read-only projection used by receipt history and dashboard metrics. */
 export async function receiptOverviewRows(context?: DbExecutor) {
-  const [sources, saved, companies] = await Promise.all([
+  const [sources, saved, companies, checks] = await Promise.all([
     receipts.sources(context),
     receipts.list(context),
     branches.list(context),
+    receiptChecks.list(context),
   ]);
   type Row = {
     mode: 'simulation' | 'live';
@@ -187,16 +195,53 @@ export async function receiptOverviewRows(context?: DbExecutor) {
         settled,
         remaining,
         paymentCount: groups.length,
-        fee: stages.reduce((sum, row) => sum + row.feeAmount, 0),
+        fee: stages.reduce(
+          (sum, row) =>
+            sum +
+            (currentReceiptCheck(
+              row,
+              checks.find((check) => check.receiptId === row.id),
+            )?.status === 'MISSING'
+              ? 0
+              : row.feeAmount),
+          0,
+        ),
       },
     });
   }
-  // Persisted receipts remain visible even if their source is no longer eligible.
-  for (const { draft, invoiceNumber, customer } of saved) {
-    if (seen.has(draft.id)) continue;
+  // Keep one workflow per invoice and mode even while its invoice is being recovered.
+  const orphaned = new Map<string, typeof saved>();
+  for (const entry of saved) {
+    if (seen.has(entry.draft.id)) continue;
+    const mode = isSimulationReceipt(entry.draft) ? 'simulation' : 'live';
+    const hasSource = sources.some(
+      (source) => source.invoiceId === entry.draft.invoiceId && source.mode === mode,
+    );
+    const key = entry.draft.invoiceId + ':' + mode + (hasSource ? ':' + entry.draft.id : '');
+    const records = orphaned.get(key) ?? [];
+    records.push(entry);
+    orphaned.set(key, records);
+  }
+  for (const entries of orphaned.values()) {
+    const chosen =
+      entries.find(({ draft }) => draft.status === 'NEEDS_REVIEW') ??
+      entries.find(({ draft }) => ['QUEUED', 'SENDING', 'DRAFT'].includes(draft.status)) ??
+      entries[0];
+    const { draft, invoiceNumber, customer } = chosen;
+    const payments = [
+      ...new Map(
+        entries
+          .flatMap(({ draft }) => draft.sourcePayments)
+          .map((payment) => [payment.id, payment]),
+      ).values(),
+    ];
+    const gross = payments.reduce((sum, payment) => sum + payment.amount, 0);
+    const settled = entries
+      .filter(({ draft }) => draft.status === 'SUCCEEDED')
+      .reduce((sum, { draft }) => sum + draft.grossAmount, 0);
     const error =
       sourceErrors.get(draft.invoiceId) ??
-      'Pembayaran sumber tidak lagi cocok. Riwayat tersimpan tetap tersedia untuk pemeriksaan.';
+      'Faktur atau pembayaran sumber belum siap. Periksa Faktur Penjualan dan riwayat penerimaan.';
     rows.push({
       mode: isSimulationReceipt(draft) ? 'simulation' : 'live',
       invoiceId: draft.invoiceId,
@@ -205,28 +250,70 @@ export async function receiptOverviewRows(context?: DbExecutor) {
       branchId: draft.branchId,
       branchName: companyName(draft.branchId),
       sourceKey: draft.sourceKey,
-      sourceMethod: draft.sourceMethod,
+      sourceMethod:
+        new Set(payments.map((payment) => payment.method)).size > 1 ? 'mixed' : draft.sourceMethod,
       paidAt: draft.sourcePayments[0]?.paidAt ?? draft.createdAt.toISOString(),
-      gross: draft.grossAmount,
-      grouped: draft.sourcePayments.some((row) => row.id.endsWith(':collection')),
-      paymentCount: draft.sourcePayments.length,
+      gross,
+      grouped: payments.some((payment) => payment.id.endsWith(':collection')),
+      paymentCount: payments.length,
       status: draft.status === 'DRAFT' ? 'NEEDS_REVIEW' : draft.status,
       draft: publicDraft(draft),
       error,
+      settlement: {
+        gross,
+        settled,
+        remaining: Math.max(0, gross - settled),
+        paymentCount: new Set(entries.map(({ draft }) => paymentKey(draft))).size,
+        fee: entries
+          .filter(({ draft }) => draft.status === 'SUCCEEDED')
+          .reduce((sum, { draft }) => sum + draft.feeAmount, 0),
+      },
     });
   }
-  return rows;
+  const priority = { MISSING: 0, DIFFERENT: 1, RELINK_REQUIRED: 2, ERROR: 3, MATCHED: 4 };
+  return rows.map((row) => {
+    const records = saved
+      .filter(
+        ({ draft }) =>
+          draft.invoiceId === row.invoiceId &&
+          isSimulationReceipt(draft) === (row.mode === 'simulation'),
+      )
+      .map(({ draft }) => draft);
+    const observations = records
+      .map((record) =>
+        publicReceiptCheck(
+          record,
+          checks.find((check) => check.receiptId === record.id),
+        ),
+      )
+      .filter((check) => check !== null)
+      .sort((a, b) => priority[a.status] - priority[b.status]);
+    return {
+      ...row,
+      accurateSync: observations[0] ?? null,
+      syncTargets: records
+        .filter(canSyncReceipt)
+        .map((record) => ({ id: record.id, version: record.version, number: record.number })),
+    };
+  });
 }
 
-export async function receiptOverview(filters: z.infer<typeof receiptFilters>) {
-  const rows = await receiptOverviewRows();
-  const entries = rows.filter((row) => {
+function receiptEntries(
+  rows: Awaited<ReturnType<typeof receiptOverviewRows>>,
+  filters: z.infer<typeof receiptFilters>,
+  withStatus = false,
+) {
+  return rows.filter((row) => {
     const date = row.draft?.paymentDate || day(row.paidAt);
     const search = filters.search.toLocaleLowerCase('id');
     return (
       (!filters.branch || row.branchId === filters.branch) &&
       (!filters.from || date >= filters.from) &&
       (!filters.to || date <= filters.to) &&
+      (!withStatus ||
+        (filters.status === 'PROCESSING'
+          ? ['QUEUED', 'SENDING'].includes(row.status)
+          : !filters.status || row.status === filters.status)) &&
       (!search ||
         [
           row.invoiceNumber,
@@ -237,6 +324,17 @@ export async function receiptOverview(filters: z.infer<typeof receiptFilters>) {
         ].some((value) => value?.toLocaleLowerCase('id').includes(search)))
     );
   });
+}
+export async function receiptSyncTargets(filters: z.infer<typeof receiptFilters>) {
+  const rows = receiptEntries(await receiptOverviewRows(), filters, true);
+  return [
+    ...new Map(
+      rows.flatMap((row) => row.syncTargets).map((target) => [target.id, target]),
+    ).values(),
+  ];
+}
+export async function receiptOverview(filters: z.infer<typeof receiptFilters>) {
+  const entries = receiptEntries(await receiptOverviewRows(), filters);
   const summary = { review: 0, draft: 0, processing: 0, succeeded: 0, attention: 0, partial: 0 };
   for (const row of entries) {
     if (row.status === 'PARTIAL') summary.partial++;
@@ -254,10 +352,13 @@ export async function receiptOverview(filters: z.infer<typeof receiptFilters>) {
   const total = filtered.length;
   const page = Math.min(filters.page, Math.max(1, Math.ceil(total / filters.pageSize)));
   return {
-    items: await Promise.all(filtered.slice((page - 1) * filters.pageSize, page * filters.pageSize).map(async (row) => ({
-      ...row,
-      simulationDeletion: row.mode === 'simulation' ? await simulationDeletionState(row.invoiceId) : null,
-    }))),
+    items: await Promise.all(
+      filtered.slice((page - 1) * filters.pageSize, page * filters.pageSize).map(async (row) => ({
+        ...row,
+        simulationDeletion:
+          row.mode === 'simulation' ? await simulationDeletionState(row.invoiceId) : null,
+      })),
+    ),
     total,
     page,
     pageSize: filters.pageSize,
@@ -548,11 +649,22 @@ export async function receiptDetail(id: string) {
     (row) => isSimulationReceipt(row) === isSimulationReceipt(draft),
   );
   const progress = sourceProgress(group, records);
+  const checks = await receiptChecks.forInvoice(draft.invoiceId);
+  const missing = missingReceiptIds(records, checks);
+  const currentCheck = currentReceiptCheck(
+    draft,
+    checks.find((check) => check.receiptId === draft.id),
+  );
   const available = Math.max(
     0,
     group.gross -
       progress.completed
         .filter((row) => row.id !== draft.id)
+        .reduce((sum, row) => sum + row.grossAmount, 0) -
+      records
+        .filter(
+          (row) => row.id !== draft.id && paymentKey(row) === group.key && missing.has(row.id),
+        )
         .reduce((sum, row) => sum + row.grossAmount, 0),
   );
   const paymentSummaries = source
@@ -572,6 +684,8 @@ export async function receiptDetail(id: string) {
   const settled = paymentSummaries.reduce((sum, payment) => sum + payment.settled, 0);
   const sourceTotal = paymentSummaries.reduce((sum, payment) => sum + payment.gross, 0);
   return {
+    accurateSync: publicReceiptCheck(draft, currentCheck),
+    canSyncAccurate: canSyncReceipt(draft),
     settlement: {
       available,
       settled: progress.settled,
@@ -591,6 +705,10 @@ export async function receiptDetail(id: string) {
         paymentDate: row.paymentDate,
         error: row.error,
         rateBps: row.rateBps,
+        accurateSync: publicReceiptCheck(
+          row,
+          checks.find((check) => check.receiptId === row.id),
+        ),
       })),
       feeBasisByRate: progress.completed
         .filter((row) => row.id !== draft.id)
@@ -663,7 +781,7 @@ export async function receiptDetail(id: string) {
         !draft.attemptedAt &&
         sourceNumber === null &&
         (records.length === 1 || records.every((row) => !row.baseNumber)),
-      canCheck: draft.status === 'NEEDS_REVIEW' && !!draft.attemptedAt,
+      canCheck: draft.status === 'NEEDS_REVIEW' && !!draft.attemptedAt && !currentCheck,
       canReopen:
         draft.status === 'NEEDS_REVIEW' &&
         (!draft.attemptedAt || !!draft.verification?.writeRejected),

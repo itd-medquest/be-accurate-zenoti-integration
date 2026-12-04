@@ -36,6 +36,20 @@ export class AccurateReceiptRejected extends HttpError {
     super(422, message);
   }
 }
+export class AccurateRequestRejected extends HttpError {
+  constructor(
+    status: number,
+    message: string,
+    readonly vendorStatus: number,
+  ) {
+    super(status, message);
+  }
+}
+export class AccurateInvoiceRejected extends HttpError {
+  constructor(message: string) {
+    super(422, message);
+  }
+}
 
 export function accurateHost(input: string) {
   let url: URL;
@@ -116,12 +130,13 @@ export class AccurateClient {
           : Array.isArray(detail)
             ? detail.filter((v): v is string => typeof v === 'string').join('; ')
             : '';
-      throw new HttpError(
+      throw new AccurateRequestRejected(
         response.status === 429 ? 429 : 422,
         this.redact(
           messages ||
             `Accurate menolak request (HTTP ${response.status}). Periksa token, hak akses, atau data yang dikirim.`,
         ),
+        response.status,
       );
     }
     return parsed.data;
@@ -296,7 +311,16 @@ export class AccurateClient {
     if (result.id !== id) throw new HttpError(422, 'ID faktur Accurate tidak cocok.');
     return result;
   }
-  async findReceipt(profile: AccurateProfile, number: string) {
+  async receiptDetail(profile: AccurateProfile, id: string) {
+    const response = await this.request(
+      `${profile.host}/accurate/api/sales-receipt/detail.do?id=${encodeURIComponent(id)}`,
+      'GET',
+    );
+    const result = readAccurateReceipt(response.d ?? response.r, true);
+    if (result.id !== id) throw new HttpError(422, 'ID penerimaan Accurate tidak cocok.');
+    return result;
+  }
+  async findReceipt(profile: AccurateProfile, number: string, allowEmptyDescription = false) {
     const url = new URL(`${profile.host}/accurate/api/sales-receipt/list.do`);
     url.searchParams.set('filter.number.op', 'EQUAL');
     url.searchParams.set('filter.number.val', number);
@@ -309,7 +333,10 @@ export class AccurateClient {
     if (rows.length > 1)
       throw new HttpError(422, 'Nomor penerimaan Accurate tidak unik. Periksa duplikat.');
     if (!rows.length) return undefined;
-    const result = readAccurateReceipt(await this.receiptReference(profile, number));
+    const result = readAccurateReceipt(
+      await this.receiptReference(profile, number),
+      allowEmptyDescription,
+    );
     if (result.id !== identifier(object(rows[0]).id))
       throw new HttpError(422, 'Identitas hasil pencarian penerimaan berubah.');
     return result;
@@ -454,7 +481,11 @@ export class AccurateClient {
       `${profile.host}/accurate/api/sales-invoice/save.do`,
       'POST',
       payload,
-    );
+    ).catch((cause: unknown) => {
+      if (cause instanceof AccurateRequestRejected && cause.vendorStatus === 200)
+        throw new AccurateInvoiceRejected(cause.message);
+      throw cause;
+    });
     const id = identifier(object(response.r ?? response.d).id);
     if (id) return this.invoiceDetail(profile, id);
     const found = await this.findInvoice(profile, payload.number);

@@ -5,6 +5,8 @@ import type { ReceiptSourceGroup, ReceiptMethod } from '../types/receipt.types.j
 import { settlementAmounts, type ReceiptAmountMode } from '../utils/receipt-settlement.js';
 import { HttpError } from '../utils/http-error.js';
 import { isSimulationReceipt } from '../utils/receipt-mode.js';
+import * as receiptChecks from '../repositories/receipt-reconciliation.repository.js';
+import { missingReceiptIds } from '../utils/receipt-reconciliation.js';
 
 type Receipt = typeof accurateReceipts.$inferSelect;
 export const paymentKey = (row: Receipt) => row.paymentSourceKey ?? row.sourceKey;
@@ -31,9 +33,19 @@ export async function allocationAmounts(
   const records = (await receipts.forInvoice(row.invoiceId, context)).filter(
     (record) => isSimulationReceipt(record) === isSimulationReceipt(row),
   );
+  const missing = missingReceiptIds(
+    records,
+    await receiptChecks.forInvoice(row.invoiceId, context),
+  );
+  const reserved = records
+    .filter(
+      (record) =>
+        record.id !== row.id && paymentKey(record) === group.key && missing.has(record.id),
+    )
+    .reduce((sum, record) => sum + record.grossAmount, 0);
   const progress = sourceProgress(
     group,
-    records.filter((record) => record.id !== row.id),
+    records.filter((record) => record.id !== row.id && !missing.has(record.id)),
   );
   if (
     progress.settled > group.gross ||
@@ -48,7 +60,7 @@ export async function allocationAmounts(
   );
   try {
     return settlementAmounts({
-      remaining: progress.remaining,
+      remaining: Math.max(0, progress.remaining - reserved),
       priorGross: bucket.reduce((sum, record) => sum + record.grossAmount, 0),
       priorFee: bucket.reduce((sum, record) => sum + record.feeAmount, 0),
       rateBps,

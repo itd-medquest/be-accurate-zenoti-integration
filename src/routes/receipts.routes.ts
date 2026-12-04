@@ -1,5 +1,10 @@
 import { Router } from 'express';
 import * as receipts from '../controllers/receipts.controller.js';
+import * as receiptSync from '../controllers/receipt-reconciliation.controller.js';
+import {
+  receiptSyncCheckInput,
+  receiptSyncResolveInput,
+} from '../validations/receipt-reconciliation.validation.js';
 import { removeReceipt } from '../controllers/simulation-deletion.controller.js';
 import {
   simulationDeleteInput,
@@ -22,6 +27,24 @@ import {
 } from '../validations/receipts.validation.js';
 
 export const receiptsRouter = Router();
+receiptsRouter.get(
+  '/accurate-sync/targets',
+  operate,
+  validate({ query: receiptFilters }),
+  receiptSync.targets,
+);
+receiptsRouter.post(
+  '/:id/accurate-sync',
+  operate,
+  validate({ params: receiptIdParams, body: receiptSyncCheckInput }),
+  receiptSync.check,
+);
+receiptsRouter.post(
+  '/:id/accurate-sync/resolve',
+  operate,
+  validate({ params: receiptIdParams, body: receiptSyncResolveInput }),
+  receiptSync.resolve,
+);
 receiptsRouter.delete(
   '/simulations/:invoiceId',
   operate,

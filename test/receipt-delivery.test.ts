@@ -21,6 +21,7 @@ const { migrate } = await import('../src/db/migrate.js');
 const schema = await import('../src/db/schema/index.js');
 const draftService = await import('../src/services/receipts.service.js');
 const delivery = await import('../src/services/receipt-delivery.service.js');
+const receiptSync = await import('../src/services/receipt-reconciliation.service.js');
 const { receiptSourceGroups } = await import('../src/utils/receipt-amounts.js');
 const { encrypt } = await import('../src/utils/encryption.js');
 const actorId = randomUUID();
@@ -169,8 +170,25 @@ globalThis.fetch = async (input, init) => {
     });
   }
   if (url.pathname.endsWith('/sales-receipt/list.do')) {
+    if (mode === 'sync-network') throw new Error('Offline');
+    if (mode === 'sync-denied')
+      return Response.json({ s: false, d: ['Tidak memiliki hak akses'] }, { status: 403 });
+    if (mode === 'sync-malformed') return Response.json({ s: true, d: null });
     const row = remoteReceipts.get(url.searchParams.get('filter.number.val') ?? '');
+    if (mode === 'sync-inconsistent') return Response.json({ s: true, d: [] });
     return Response.json({ s: true, d: row ? [{ id: row.id, number: row.number }] : [] });
+  }
+  if (url.pathname.endsWith('/sales-receipt/detail.do') && url.searchParams.has('id')) {
+    if (mode === 'sync-false-missing')
+      return Response.json({ s: false, d: ['Penerimaan Penjualan tidak tepat'] }, { status: 500 });
+    if (mode === 'sync-id-denied')
+      return Response.json({ s: false, d: ['Tidak memiliki hak akses'] }, { status: 403 });
+    const row = [...remoteReceipts.values()].find(
+      (value) => String(value.id) === url.searchParams.get('id'),
+    );
+    return Response.json(
+      row ? { s: true, d: row } : { s: false, d: ['Penerimaan Penjualan tidak tepat'] },
+    );
   }
   if (url.pathname.endsWith('/sales-receipt/detail.do'))
     return Response.json({ s: true, d: remoteReceipts.get(url.searchParams.get('number') ?? '') });
@@ -261,6 +279,15 @@ async function fixture(
     accurateDatabaseId: '99',
     accurateBranchId: '300',
   });
+  await db
+    .insert(schema.accurateDestinations)
+    .values({
+      branchId,
+      databaseId: '99',
+      databaseName: 'Test',
+      targetBranchId: '300',
+      targetBranchName: 'Test',
+    });
   await db.insert(schema.invoices).values({
     id,
     branchId,
@@ -372,6 +399,7 @@ async function fixture(
   }
   return {
     drafts,
+    branchId,
     id,
     targetId,
     mappingId,
@@ -1141,6 +1169,394 @@ test('contract parser rejects missing values and fractional amounts instead of t
   for (const chequeAmount of [null, '', '   ', 147000.1])
     assert.throws(() => readAccurateReceipt({ ...row, chequeAmount }));
   assert.throws(() => readAccurateReceipt({ ...row, useCredit: true }));
+});
+
+async function successfulReceipt(f: Awaited<ReturnType<typeof fixture>>, row = f.drafts[0]) {
+  await enqueue(row);
+  await delivery.processOneReceipt();
+  const saved = await stored(row.id);
+  assert.equal(saved.status, 'SUCCEEDED', saved.error ?? '');
+  return saved;
+}
+const syncScope = (row: Awaited<ReturnType<typeof stored>>) => ({
+  id: row.id,
+  version: row.version,
+  actorId,
+});
+const historyFilters = {
+  search: '',
+  branch: '',
+  status: '' as const,
+  page: 1,
+  pageSize: 25 as const,
+};
+function removeReceipt(
+  f: Awaited<ReturnType<typeof fixture>>,
+  row: Awaited<ReturnType<typeof stored>>,
+) {
+  remoteReceipts.delete(row.number);
+  const invoice = invoices.get(f.targetId);
+  assert.ok(invoice);
+  invoice.owing += row.grossAmount;
+}
+
+test('receipt Sync verifies a successful receipt by number and ID without sending a financial write', async () => {
+  const f = await fixture(),
+    row = await successfulReceipt(f),
+    before = writes;
+  const check = await receiptSync.checkReceiptSync(syncScope(row));
+  assert.equal(check?.status, 'MATCHED');
+  assert.equal((await stored(row.id)).status, 'SUCCEEDED');
+  const overview = await draftService.receiptOverview({ ...historyFilters, branch: f.branchId });
+  assert.equal(overview.items[0].accurateSync?.status, 'MATCHED');
+  assert.equal(overview.items[0].syncTargets.length, 1);
+  assert.equal(
+    (await draftService.receiptSyncTargets({ ...historyFilters, branch: f.branchId })).length,
+    1,
+  );
+  assert.equal(
+    (await draftService.receiptSyncTargets({ ...historyFilters, branch: 'missing' })).length,
+    0,
+  );
+  assert.equal(writes, before);
+});
+
+test('a deleted receipt reopens as an editable draft, retains its number and archive, and sends only after a new confirmation', async () => {
+  const f = await fixture(),
+    row = await successfulReceipt(f),
+    before = writes;
+  removeReceipt(f, row);
+  const check = await receiptSync.checkReceiptSync(syncScope(row));
+  assert.equal(check?.status, 'MISSING');
+  assert.equal(check?.canEdit, true);
+  const missing = await stored(row.id);
+  assert.equal(missing.status, 'NEEDS_REVIEW');
+  assert.equal(
+    (await draftService.receiptDetail(row.id)).settlement.invoiceRemaining,
+    row.grossAmount,
+  );
+  const opened = await receiptSync.resolveReceiptSync(syncScope(missing), check!.version, 'edit');
+  assert.equal(opened.status, 'DRAFT');
+  assert.equal(opened.number, row.number);
+  assert.equal(opened.targetId, null);
+  assert.equal(opened.attemptedAt, null);
+  assert.equal(writes, before);
+  const updated = await draftService.saveReceiptDraft(
+    opened.id,
+    {
+      version: opened.version,
+      mappingId: f.mappingId,
+      mappingVersion: 1,
+      paymentDate: '2026-11-02',
+      paymentReference: 'Edited reference',
+      notes: 'Edited Finance note',
+      amountMode: 'GROSS',
+      inputAmount: 100000,
+      rateOverrideBps: 180,
+    },
+    actorId,
+  );
+  assert.equal(updated.grossAmount, 100000);
+  assert.equal(updated.feeAmount, 1800);
+  assert.equal(writes, before);
+  const completed = await successfulReceipt(f, updated);
+  assert.notEqual(completed.targetId, row.targetId);
+  assert.equal(completed.number, row.number);
+  assert.equal(completed.paymentReference, 'Edited reference');
+  assert.equal(completed.rateBps, 180);
+  assert.equal(writes, before + 1);
+  const archives = await db
+    .select()
+    .from(schema.accurateReceiptArchives)
+    .where(eq(schema.accurateReceiptArchives.receiptId, row.id));
+  assert.equal(archives.length, 2);
+  assert.equal(archives[0].snapshot.status, 'SUCCEEDED');
+  assert.equal((await draftService.receiptDetail(row.id)).settlement.invoiceRemaining, 100001);
+});
+
+test('a manually recreated receipt with a new ID and the same financial allocation relinks without another payment', async () => {
+  const f = await fixture(),
+    row = await successfulReceipt(f),
+    before = writes;
+  const remote = remoteReceipts.get(row.number);
+  assert.ok(remote);
+  const replacement = { ...remote, id: ++serial, description: '' };
+  remoteReceipts.set(row.number, replacement);
+  const check = await receiptSync.checkReceiptSync(syncScope(row));
+  assert.equal(check?.status, 'RELINK_REQUIRED');
+  const current = await stored(row.id);
+  assert.equal(current.targetId, row.targetId);
+  const relinked = await receiptSync.resolveReceiptSync(
+    syncScope(current),
+    check!.version,
+    'relink',
+  );
+  assert.equal(relinked.targetId, String(replacement.id));
+  assert.equal(relinked.status, 'SUCCEEDED');
+  assert.equal(writes, before);
+});
+
+for (const failure of [
+  'sync-network',
+  'sync-denied',
+  'sync-malformed',
+  'sync-id-denied',
+  'sync-false-missing',
+])
+  test(`receipt ${failure} never proves absence or authorizes editing`, async () => {
+    const f = await fixture(),
+      row = await successfulReceipt(f),
+      before = writes;
+    mode = failure;
+    const check = await receiptSync.checkReceiptSync(syncScope(row));
+    assert.equal(check?.status, 'ERROR');
+    assert.equal(check?.canEdit, false);
+    assert.equal((await stored(row.id)).status, 'SUCCEEDED');
+    assert.equal((await draftService.receiptDetail(row.id)).settlement.invoiceRemaining, 0);
+    assert.equal(writes, before);
+    mode = 'normal';
+  });
+
+test('renamed receipts and conflicting ID/number lookups cannot authorize a duplicate payment', async () => {
+  const f = await fixture(),
+    row = await successfulReceipt(f),
+    before = writes;
+  mode = 'sync-inconsistent';
+  const inconsistent = await receiptSync.checkReceiptSync(syncScope(row));
+  assert.equal(inconsistent?.status, 'DIFFERENT');
+  assert.equal(inconsistent?.canEdit, false);
+  mode = 'normal';
+  const remote = remoteReceipts.get(row.number);
+  assert.ok(remote);
+  remoteReceipts.delete(row.number);
+  remoteReceipts.set('RENAMED', { ...remote, number: 'RENAMED' });
+  const renamed = await receiptSync.checkReceiptSync(syncScope(await stored(row.id)));
+  assert.equal(renamed?.status, 'DIFFERENT');
+  assert.equal(renamed?.canEdit, false);
+  assert.equal(writes, before);
+});
+
+for (const property of ['chequeAmount', 'branchId', 'customerId', 'bankId', 'transDate'])
+  test(`receipt recreation with a different ${property} remains blocked`, async () => {
+    const f = await fixture(),
+      row = await successfulReceipt(f),
+      before = writes;
+    const remote = remoteReceipts.get(row.number);
+    assert.ok(remote);
+    remoteReceipts.set(row.number, {
+      ...remote,
+      id: ++serial,
+      [property]: property === 'transDate' ? '02/11/2026' : 999,
+    });
+    const check = await receiptSync.checkReceiptSync(syncScope(row));
+    assert.ok(check && ['DIFFERENT', 'ERROR'].includes(check.status));
+    assert.equal(check?.canEdit, false);
+    assert.equal(check?.canRelink, false);
+    assert.equal(writes, before);
+  });
+
+test('a receipt reappearing before edit confirmation and stale confirmations never reopen a draft', async () => {
+  const f = await fixture(),
+    row = await successfulReceipt(f),
+    before = writes;
+  const remote = remoteReceipts.get(row.number);
+  assert.ok(remote);
+  removeReceipt(f, row);
+  const check = await receiptSync.checkReceiptSync(syncScope(row));
+  assert.ok(check);
+  const current = await stored(row.id);
+  await assert.rejects(
+    receiptSync.resolveReceiptSync(syncScope(current), check.version + 1, 'edit'),
+    { status: 409 },
+  );
+  remoteReceipts.set(row.number, remote);
+  invoices.get(f.targetId)!.owing -= row.grossAmount;
+  await assert.rejects(receiptSync.resolveReceiptSync(syncScope(current), check.version, 'edit'), {
+    status: 409,
+  });
+  assert.notEqual((await stored(row.id)).status, 'DRAFT');
+  assert.equal(writes, before);
+});
+
+test('a deleted receipt cannot reopen when another manual receipt has already cleared the invoice balance', async () => {
+  const f = await fixture(),
+    row = await successfulReceipt(f),
+    before = writes;
+  remoteReceipts.delete(row.number);
+  const check = await receiptSync.checkReceiptSync(syncScope(row));
+  assert.ok(check);
+  await assert.rejects(
+    receiptSync.resolveReceiptSync(syncScope(await stored(row.id)), check.version, 'edit'),
+    { status: 409 },
+  );
+  assert.equal(writes, before);
+});
+
+test('missing earlier stages recover independently without renumbering or changing later successful stages', async () => {
+  const f = await fixture();
+  const firstDraft = await draftService.saveReceiptDraft(
+    f.drafts[0].id,
+    {
+      version: f.drafts[0].version,
+      mappingId: f.mappingId,
+      mappingVersion: 1,
+      paymentDate: '2026-11-01',
+      paymentReference: 'first',
+      notes: '',
+      amountMode: 'GROSS',
+      inputAmount: 100000,
+    },
+    actorId,
+  );
+  const first = await successfulReceipt(f, firstDraft);
+  const next = await draftService.prepareReceipt(f.id, f.sourceKeys[0], actorId);
+  const nextDraft = await draftService.saveReceiptDraft(
+    next.id,
+    {
+      version: next.version,
+      mappingId: f.mappingId,
+      mappingVersion: 1,
+      paymentDate: '2026-11-01',
+      paymentReference: 'second',
+      notes: '',
+    },
+    actorId,
+  );
+  const second = await successfulReceipt(f, nextDraft);
+  removeReceipt(f, first);
+  const check = await receiptSync.checkReceiptSync(syncScope(first));
+  assert.ok(check);
+  const opened = await receiptSync.resolveReceiptSync(
+    syncScope(await stored(first.id)),
+    check.version,
+    'edit',
+  );
+  const edited = await draftService.saveReceiptDraft(
+    opened.id,
+    {
+      version: opened.version,
+      mappingId: f.mappingId,
+      mappingVersion: 1,
+      paymentDate: '2026-11-01',
+      paymentReference: 'first corrected',
+      notes: '',
+      amountMode: 'GROSS',
+      inputAmount: 100000,
+    },
+    actorId,
+  );
+  const done = await successfulReceipt(f, edited);
+  assert.equal(done.number, first.number);
+  assert.deepEqual(await stored(second.id), second);
+  assert.equal(invoices.get(f.targetId)!.owing, 0);
+  assert.equal((await draftService.receiptDetail(done.id)).settlement.invoiceRemaining, 0);
+});
+
+test('two missing stages reserve each other and can recover sequentially with their original receipt suffixes', async () => {
+  const f = await fixture();
+  const firstDraft = await draftService.saveReceiptDraft(
+    f.drafts[0].id,
+    {
+      version: f.drafts[0].version,
+      mappingId: f.mappingId,
+      mappingVersion: 1,
+      paymentDate: '2026-11-01',
+      paymentReference: 'first',
+      notes: '',
+      amountMode: 'GROSS',
+      inputAmount: 100000,
+    },
+    actorId,
+  );
+  const first = await successfulReceipt(f, firstDraft);
+  const next = await draftService.prepareReceipt(f.id, f.sourceKeys[0], actorId);
+  const secondDraft = await draftService.saveReceiptDraft(
+    next.id,
+    {
+      version: next.version,
+      mappingId: f.mappingId,
+      mappingVersion: 1,
+      paymentDate: '2026-11-01',
+      paymentReference: 'second',
+      notes: '',
+    },
+    actorId,
+  );
+  const second = await successfulReceipt(f, secondDraft),
+    before = writes;
+  removeReceipt(f, first);
+  removeReceipt(f, second);
+  const firstCheck = await receiptSync.checkReceiptSync(syncScope(first));
+  assert.ok(firstCheck);
+  const secondCheck = await receiptSync.checkReceiptSync(syncScope(second));
+  assert.ok(secondCheck);
+  const opened = await receiptSync.resolveReceiptSync(
+    syncScope(await stored(first.id)),
+    firstCheck.version,
+    'edit',
+  );
+  const concurrent = await Promise.allSettled([
+    receiptSync.resolveReceiptSync(syncScope(await stored(first.id)), firstCheck.version, 'edit'),
+    receiptSync.resolveReceiptSync(syncScope(await stored(second.id)), secondCheck.version, 'edit'),
+  ]);
+  assert.ok(concurrent.every((result) => result.status === 'rejected'));
+  assert.equal((await draftService.receiptDetail(first.id)).settlement.available, 100000);
+  await assert.rejects(
+    draftService.saveReceiptDraft(
+      opened.id,
+      {
+        version: opened.version,
+        mappingId: f.mappingId,
+        mappingVersion: 1,
+        paymentDate: '2026-11-01',
+        paymentReference: 'oversized',
+        notes: '',
+        amountMode: 'GROSS',
+        inputAmount: 200001,
+      },
+      actorId,
+    ),
+    { status: 422 },
+  );
+  const edited = await draftService.saveReceiptDraft(
+    opened.id,
+    {
+      version: opened.version,
+      mappingId: f.mappingId,
+      mappingVersion: 1,
+      paymentDate: '2026-11-01',
+      paymentReference: 'first corrected',
+      notes: '',
+      amountMode: 'GROSS',
+      inputAmount: 100000,
+    },
+    actorId,
+  );
+  const firstDone = await successfulReceipt(f, edited);
+  const secondOpened = await receiptSync.resolveReceiptSync(
+    syncScope(await stored(second.id)),
+    secondCheck.version,
+    'edit',
+  );
+  const secondEdited = await draftService.saveReceiptDraft(
+    secondOpened.id,
+    {
+      version: secondOpened.version,
+      mappingId: f.mappingId,
+      mappingVersion: 1,
+      paymentDate: '2026-11-01',
+      paymentReference: 'second corrected',
+      notes: '',
+      amountMode: 'GROSS',
+      inputAmount: 100001,
+    },
+    actorId,
+  );
+  const secondDone = await successfulReceipt(f, secondEdited);
+  assert.equal(firstDone.number, first.number);
+  assert.equal(secondDone.number, second.number);
+  assert.equal(writes, before + 2);
+  assert.equal(invoices.get(f.targetId)!.owing, 0);
 });
 
 // Run after HTTP/file cleanup hooks, including when an earlier teardown failed.

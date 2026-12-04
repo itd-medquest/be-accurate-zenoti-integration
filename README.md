@@ -167,3 +167,5 @@ Package Benefit extraction, nominal/percentage discount requests, and audited re
 Multiple payments and partial bank settlements, including the required additive MySQL migration, are documented in the [partial receipts guide](docs/partial-receipts.md).
 
 Combined dashboard counts and integration health are documented in the [dashboard metrics guide](docs/dashboard-metrics.md).
+
+Manual receipt Sync and editable invoice/receipt recovery, including the required additive migration, are documented in the [recovery guide](docs/receipt-sync-recovery.md).
