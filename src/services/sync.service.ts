@@ -17,7 +17,8 @@ import { deliverInvoice } from './accurate-delivery.service.js';
 import { accurateConnection } from './accurate-connection.service.js';
 import { chargeableItems, isFullRedemption, isLocalOnlyInvoice } from '../utils/redemption.js';
 import * as invoiceChecks from '../repositories/invoice-reconciliation.repository.js';
-import { deliveryFingerprint } from '../utils/invoice-reconciliation.js';
+import { deliveryFingerprint, invoiceAttemptFingerprint } from '../utils/invoice-reconciliation.js';
+import { AccurateInvoiceRejected } from './integrations/accurate-client.js';
 export async function enqueue(invoiceId: string, actorId: string) {
   return withTransaction((tx) => enqueueWithTransaction(tx, invoiceId, actorId));
 }
@@ -28,6 +29,8 @@ export async function enqueueWithTransaction(
 ) {
   const [invoice] = await invoicesRepository.lockById(invoiceId, tx);
   if (!invoice) throw new HttpError(404, 'Invoice tidak ditemukan.');
+  if (invoice.syncStatus === 'RECOVERY_DRAFT')
+    throw new HttpError(409, 'Lengkapi dan submit draft pemulihan faktur sebelum mengirim ulang.');
   if (invoice.syncStatus.startsWith('LOCAL_ONLY') || isLocalOnlyInvoice(invoice))
     throw new HttpError(
       409,
@@ -248,8 +251,8 @@ export async function processOne() {
         job.id,
         tx,
       );
-      if (await accurateRepository.delivery(job.invoiceId, tx))
-        await accurateRepository.updateDelivery(job.invoiceId, { status }, tx);
+      const failedDelivery = await accurateRepository.delivery(job.invoiceId, tx);
+      if (failedDelivery) await accurateRepository.updateDelivery(job.invoiceId, { status }, tx);
       await syncAttemptsRepository.create(
         {
           id: randomUUID(),
@@ -257,6 +260,13 @@ export async function processOne() {
           actorId: job.actorId,
           status,
           message,
+          response:
+            error instanceof AccurateInvoiceRejected && failedDelivery?.attemptedAt
+              ? {
+                  kind: 'accurate.invoice.write-rejected',
+                  fingerprint: invoiceAttemptFingerprint(failedDelivery),
+                }
+              : undefined,
         },
         tx,
       );

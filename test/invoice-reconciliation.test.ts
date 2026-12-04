@@ -25,7 +25,8 @@ const { app } = await import('../src/app.js');
 const { encrypt } = await import('../src/utils/encryption.js');
 const { hashPassword } = await import('better-auth/crypto');
 const { receiptSourceGroups } = await import('../src/utils/receipt-amounts.js');
-const { getImport } = await import('../src/services/import.service.js');
+const { getImport, correctImportItem, markImportRowReviewed, submitImport, deleteImport } =
+  await import('../src/services/import.service.js');
 const { getImportOverview } = await import('../src/services/import-overview.service.js');
 const { importOverviewQuerySchema } =
   await import('../src/validations/import-overview.validation.js');
@@ -111,6 +112,11 @@ globalThis.fetch = async (input, init) => {
   if (url.pathname.endsWith('/glaccount/list.do')) return Response.json({ s: true, d: accounts });
   if (url.pathname.endsWith('/sales-invoice/save.do')) {
     writes++;
+    if (mode === 'reject-invoice-save' || mode === 'reject-invoice-server')
+      return Response.json(
+        { s: false, d: ['Mapping item belum sesuai'] },
+        { status: mode === 'reject-invoice-server' ? 500 : 200 },
+      );
     const body = new URLSearchParams(String(init?.body));
     assert.equal(init?.method, 'POST');
     assert.equal(body.has('id'), false);
@@ -160,15 +166,13 @@ before(async () => {
     const id = role === 'finance' ? actorId : randomUUID();
     const email = `${role}@reconciliation.example.test`;
     await db.insert(s.user).values({ id, name: role, email, role, active: true });
-    await db
-      .insert(s.account)
-      .values({
-        id: randomUUID(),
-        userId: id,
-        accountId: id,
-        providerId: 'credential',
-        password: hash,
-      });
+    await db.insert(s.account).values({
+      id: randomUUID(),
+      userId: id,
+      accountId: id,
+      providerId: 'credential',
+      password: hash,
+    });
     const response = await nativeFetch(base + '/api/auth/sign-in/email', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:3000' },
@@ -220,42 +224,36 @@ async function fixture() {
       paidAt: '2026-11-06T00:00:00+07:00',
     },
   ];
-  await db
-    .insert(s.branches)
-    .values({
-      id: branchId,
-      name: number,
-      centerId: number,
-      accurateDatabaseId: '99',
-      accurateBranchId: '300',
-    });
-  await db
-    .insert(s.accurateDestinations)
-    .values({
-      branchId,
-      databaseId: '99',
-      databaseName: 'Test',
-      targetBranchId: '300',
-      targetBranchName: 'Test',
-    });
-  await db
-    .insert(s.invoices)
-    .values({
-      id: invoiceId,
-      sourceId: invoiceId,
-      branchId,
-      number,
-      customer: 'Customer',
-      customerId: 'CUSTOMER',
-      date: new Date('2026-11-06T00:00:00+07:00'),
-      businessStatus: 'CLOSED',
-      paymentStatus: 'PAID',
-      syncStatus: 'SYNCED',
-      total: 199000,
-      outstanding: 0,
-      items,
-      payments,
-    });
+  await db.insert(s.branches).values({
+    id: branchId,
+    name: number,
+    centerId: number,
+    accurateDatabaseId: '99',
+    accurateBranchId: '300',
+  });
+  await db.insert(s.accurateDestinations).values({
+    branchId,
+    databaseId: '99',
+    databaseName: 'Test',
+    targetBranchId: '300',
+    targetBranchName: 'Test',
+  });
+  await db.insert(s.invoices).values({
+    id: invoiceId,
+    sourceId: invoiceId,
+    branchId,
+    number,
+    customer: 'Customer',
+    customerId: 'CUSTOMER',
+    date: new Date('2026-11-06T00:00:00+07:00'),
+    businessStatus: 'CLOSED',
+    paymentStatus: 'PAID',
+    syncStatus: 'SYNCED',
+    total: 199000,
+    outstanding: 0,
+    items,
+    payments,
+  });
   const payload = {
     number,
     customerNo: 'CUSTOMER',
@@ -266,38 +264,40 @@ async function fixture() {
     'detailItem[0].quantity': '1',
     'detailItem[0].unitPrice': '199000',
   };
-  await db
-    .insert(s.accurateDeliveries)
-    .values({
-      invoiceId,
-      branchId,
-      databaseId: '99',
-      targetBranchId: '300',
-      sourceVersion: 1,
-      requestedNumber: number,
-      payload,
-      expectedTotal: 199000,
-      status: 'SUCCEEDED',
-      attemptedAt: new Date('2026-11-20T00:00:00Z'),
-      targetId,
-      targetNumber: number,
-    });
+  await db.insert(s.accurateDeliveries).values({
+    invoiceId,
+    branchId,
+    databaseId: '99',
+    targetBranchId: '300',
+    sourceVersion: 1,
+    requestedNumber: number,
+    payload,
+    expectedTotal: 199000,
+    status: 'SUCCEEDED',
+    attemptedAt: new Date('2026-11-20T00:00:00Z'),
+    targetId,
+    targetNumber: number,
+  });
   await db
     .insert(s.importBatches)
     .values({ id: batchId, branchId, uploaderId: actorId, status: 'SUBMITTED' });
-  await db
-    .insert(s.importFiles)
-    .values({
-      id: fileId,
-      batchId,
-      name: 'source.pdf',
-      storedName: 'isolated.pdf',
-      hash: 'test',
-      size: 1,
-      format: 'PDF',
-    });
+  await db.insert(s.importFiles).values({
+    id: fileId,
+    batchId,
+    name: 'source.pdf',
+    storedName: 'isolated.pdf',
+    hash: 'test',
+    size: 1,
+    format: 'PDF',
+  });
   const candidate = {
     ...emptyCandidate('PDF'),
+    accurateSelection: {
+      databaseId: '99',
+      targetBranchId: '300',
+      customer: { id: '501', code: 'CUSTOMER', name: 'Customer' },
+      items: { item: { id: '601', code: 'SERVICE', name: 'Service', unitName: 'Unit' } },
+    },
     sourceId: invoiceId,
     sourceInvoiceNumber: number,
     number: receiptNumber,
@@ -329,21 +329,19 @@ async function fixture() {
   };
   remote.set(targetId, target);
   const mappingId = randomUUID();
-  await db
-    .insert(s.receiptAccountMappings)
-    .values({
-      id: mappingId,
-      branchId,
-      databaseId: '99',
-      bank: 'BCA',
-      method: 'QRIS',
-      accountId: '101',
-      accountNo: '110101',
-      accountName: 'Test Bank',
-      feeAccountId: '201',
-      feeAccountNo: '610001',
-      feeAccountName: 'Test Fee',
-    });
+  await db.insert(s.receiptAccountMappings).values({
+    id: mappingId,
+    branchId,
+    databaseId: '99',
+    bank: 'BCA',
+    method: 'QRIS',
+    accountId: '101',
+    accountNo: '110101',
+    accountName: 'Test Bank',
+    feeAccountId: '201',
+    feeAccountNo: '610001',
+    feeAccountName: 'Test Fee',
+  });
   const draft = await receipts.prepareReceipt(
     invoiceId,
     receiptSourceGroups(payments)[0].key,
@@ -490,7 +488,15 @@ test('a resubmission with a lost response reconciles its committed invoice witho
   assert.equal(writes, priorWrites + 1);
   assert.equal((await stored(f)).status, 'SUCCEEDED');
   assert.equal((await getImport(f.batchId)).rows[0].accurateSync?.status, 'MATCHED');
-  assert.equal((await db.select().from(s.accurateDeliveryArchives).where(eq(s.accurateDeliveryArchives.invoiceId, f.invoiceId))).length, 1);
+  assert.equal(
+    (
+      await db
+        .select()
+        .from(s.accurateDeliveryArchives)
+        .where(eq(s.accurateDeliveryArchives.invoiceId, f.invoiceId))
+    ).length,
+    1,
+  );
 });
 
 for (const state of ['network', 'denied', 'malformed'])
@@ -639,4 +645,339 @@ test('HTTP Sync and resolution enforce roles, strict inputs, confirmation and ba
     .set({ status: 'PREVIEW' })
     .where(eq(s.importBatches.id, f.batchId));
   assert.equal((await request('finance')).status, 409);
+});
+
+test('a failed invoice that was never posted can be checked and reopened without losing its failed state on cancellation', async () => {
+  const f = await fixture(),
+    beforeWrites = writes;
+  remote.delete(f.target.id);
+  await db
+    .update(s.invoices)
+    .set({ syncStatus: 'NEEDS_REVIEW', error: 'Mapping needs correction' })
+    .where(eq(s.invoices.id, f.invoiceId));
+  await db
+    .update(s.accurateDeliveries)
+    .set({ status: 'NEEDS_REVIEW', targetId: null, targetNumber: null, attemptedAt: null })
+    .where(eq(s.accurateDeliveries.invoiceId, f.invoiceId));
+  assert.equal((await getImport(f.batchId)).rows[0].canSyncAccurate, true);
+  const check = await sync.checkInvoice(f.scope);
+  assert.equal(check.status, 'MISSING');
+  assert.equal((await getImport(f.batchId)).rows[0].accurateSync?.canResubmit, true);
+  const result = await sync.resolveInvoice(f.scope, check.version, 'edit');
+  assert.ok('recoveryBatchId' in result && typeof result.recoveryBatchId === 'string');
+  const draft = await getImport(result.recoveryBatchId);
+  assert.equal(draft.status, 'PREVIEW');
+  assert.equal(writes, beforeWrites);
+  await deleteImport(draft.id, draft.version, actorId);
+  assert.equal((await stored(f)).status, 'NEEDS_REVIEW');
+  assert.equal((await stored(f)).targetId, null);
+  const [invoice] = await db.select().from(s.invoices).where(eq(s.invoices.id, f.invoiceId));
+  assert.equal(invoice.syncStatus, 'NEEDS_REVIEW');
+  assert.equal(invoice.error, 'Mapping needs correction');
+  const recheck = await sync.checkInvoice(f.scope);
+  assert.equal(recheck.status, 'MISSING');
+  const reopened = await sync.resolveInvoice(f.scope, recheck.version, 'edit');
+  assert.ok('recoveryBatchId' in reopened && typeof reopened.recoveryBatchId === 'string');
+  let next = await getImport(reopened.recoveryBatchId);
+  next = await markImportRowReviewed(next.id, next.rows[0].id, next.version, actorId);
+  await submitImport(next.id, next.version, [next.rows[0].id], actorId);
+  assert.equal(writes, beforeWrites);
+  assert.equal(await worker.processOne(), true);
+  assert.equal((await stored(f)).status, 'SUCCEEDED');
+  assert.equal(writes, beforeWrites + 1);
+});
+
+test('a failed attempt with a matching remote invoice confirms its reference without another write', async () => {
+  const f = await fixture(),
+    beforeWrites = writes;
+  await db.update(s.invoices).set({ syncStatus: 'FAILED' }).where(eq(s.invoices.id, f.invoiceId));
+  await db
+    .update(s.accurateDeliveries)
+    .set({ status: 'FAILED', targetId: null, targetNumber: null })
+    .where(eq(s.accurateDeliveries.invoiceId, f.invoiceId));
+  const check = await sync.checkInvoice(f.scope);
+  assert.equal(check.status, 'RELINK_REQUIRED');
+  await sync.resolveInvoice(f.scope, check.version, 'relink');
+  assert.equal((await stored(f)).status, 'SUCCEEDED');
+  assert.equal((await stored(f)).targetId, f.target.id);
+  assert.equal((await getImport(f.batchId)).rows[0].syncStatus, 'SYNCED');
+  assert.equal(writes, beforeWrites);
+});
+
+test('an uncertain attempted write without a confirmed target cannot authorize a recovery even when the lookup is empty', async () => {
+  const f = await fixture(),
+    beforeWrites = writes;
+  remote.delete(f.target.id);
+  await db
+    .update(s.invoices)
+    .set({ syncStatus: 'NEEDS_REVIEW' })
+    .where(eq(s.invoices.id, f.invoiceId));
+  await db
+    .update(s.accurateDeliveries)
+    .set({ status: 'NEEDS_REVIEW', targetId: null, targetNumber: null })
+    .where(eq(s.accurateDeliveries.invoiceId, f.invoiceId));
+  const check = await sync.checkInvoice(f.scope);
+  assert.equal(check.status, 'HELD');
+  assert.equal((await getImport(f.batchId)).rows[0].accurateSync?.canResubmit, false);
+  await assert.rejects(sync.resolveInvoice(f.scope, check.version, 'edit'), { status: 409 });
+  assert.equal(writes, beforeWrites);
+});
+
+test('a missing invoice with invalid old item totals can open a correction draft but cannot submit without repair', async () => {
+  const f = await fixture(),
+    beforeWrites = writes;
+  remote.delete(f.target.id);
+  const original = await getImport(f.batchId);
+  const candidate = {
+    ...original.rows[0].candidate,
+    items: original.rows[0].candidate.items.map((item) => ({ ...item, unitPrice: 1 })),
+  };
+  await db.update(s.invoices).set({ items: candidate.items }).where(eq(s.invoices.id, f.invoiceId));
+  await db.update(s.importRows).set({ candidate }).where(eq(s.importRows.id, f.rowId));
+  const check = await sync.checkInvoice(f.scope);
+  const result = await sync.resolveInvoice(f.scope, check.version, 'edit');
+  assert.ok('recoveryBatchId' in result && typeof result.recoveryBatchId === 'string');
+  let draft = await getImport(result.recoveryBatchId);
+  await assert.rejects(submitImport(draft.id, draft.version, [draft.rows[0].id], actorId), {
+    status: 422,
+  });
+  draft = await correctImportItem(
+    draft.id,
+    draft.rows[0].id,
+    'item',
+    draft.version,
+    {
+      name: 'Corrected service',
+      quantity: 1,
+      unitPrice: 199000,
+      discountPercent: 0,
+      taxPercent: 0,
+      reason: 'Correct old invalid item value',
+    },
+    actorId,
+  );
+  draft = await markImportRowReviewed(draft.id, draft.rows[0].id, draft.version, actorId);
+  await submitImport(draft.id, draft.version, [draft.rows[0].id], actorId);
+  assert.equal(writes, beforeWrites);
+  assert.equal(await worker.processOne(), true);
+  assert.equal((await stored(f)).status, 'SUCCEEDED');
+  assert.equal(writes, beforeWrites + 1);
+});
+
+async function rejectedInvoice(modeValue: string) {
+  const f = await fixture();
+  remote.delete(f.target.id);
+  await db.update(s.invoices).set({ syncStatus: 'PENDING' }).where(eq(s.invoices.id, f.invoiceId));
+  await db
+    .update(s.accurateDeliveries)
+    .set({ status: 'PENDING', targetId: null, targetNumber: null, attemptedAt: null })
+    .where(eq(s.accurateDeliveries.invoiceId, f.invoiceId));
+  mode = modeValue;
+  await worker.enqueue(f.invoiceId, actorId);
+  assert.equal(await worker.processOne(), true);
+  assert.equal((await stored(f)).status, 'NEEDS_REVIEW');
+  return f;
+}
+
+test('an explicit Accurate write rejection authorizes editing only after a fresh empty lookup and preserves one corrected submission', async () => {
+  const f = await rejectedInvoice('reject-invoice-save'),
+    beforeWrites = writes;
+  assert.ok((await stored(f)).attemptedAt);
+  const check = await sync.checkInvoice(f.scope);
+  assert.equal(check.status, 'MISSING');
+  const result = await sync.resolveInvoice(f.scope, check.version, 'edit');
+  assert.ok('recoveryBatchId' in result && typeof result.recoveryBatchId === 'string');
+  let draft = await getImport(result.recoveryBatchId);
+  draft = await correctImportItem(
+    draft.id,
+    draft.rows[0].id,
+    'item',
+    draft.version,
+    {
+      name: 'Service corrected after rejection',
+      quantity: 1,
+      unitPrice: 199000,
+      reason: 'Correct mapping after explicit rejection',
+    },
+    actorId,
+  );
+  draft = await markImportRowReviewed(draft.id, draft.rows[0].id, draft.version, actorId);
+  mode = 'normal';
+  await submitImport(draft.id, draft.version, [draft.rows[0].id], actorId);
+  assert.equal(writes, beforeWrites);
+  assert.equal(await worker.processOne(), true);
+  assert.equal((await stored(f)).status, 'SUCCEEDED');
+  assert.equal(writes, beforeWrites + 1);
+});
+
+test('a server error containing rejection text does not prove that an attempted invoice write was rejected', async () => {
+  const f = await rejectedInvoice('reject-invoice-server');
+  assert.equal((await sync.checkInvoice(f.scope)).status, 'HELD');
+  assert.equal((await getImport(f.batchId)).rows[0].accurateSync?.canResubmit, false);
+});
+
+test('rejection evidence for another payload cannot authorize a replacement write', async () => {
+  const f = await rejectedInvoice('reject-invoice-save');
+  const prior = await stored(f);
+  await db
+    .update(s.accurateDeliveries)
+    .set({ payload: { ...prior.payload, description: 'changed after rejection' } })
+    .where(eq(s.accurateDeliveries.invoiceId, f.invoiceId));
+  assert.equal((await sync.checkInvoice(f.scope)).status, 'HELD');
+});
+
+test('refund and void invoices retain their existing manual correction hold', async () => {
+  for (const kind of ['refund', 'void'] as const) {
+    const f = await fixture(),
+      beforeWrites = writes;
+    remote.delete(f.target.id);
+    await db
+      .update(s.invoices)
+      .set(kind === 'refund' ? { exception: 'REFUND' } : { businessStatus: 'VOIDED' })
+      .where(eq(s.invoices.id, f.invoiceId));
+    const check = await sync.checkInvoice(f.scope);
+    await assert.rejects(sync.resolveInvoice(f.scope, check.version, 'edit'), /Refund\/void/);
+    assert.equal((await stored(f)).status, 'SUCCEEDED');
+    assert.equal(writes, beforeWrites);
+  }
+});
+
+test('a missing invoice opens a separate editable recovery draft and only sends the reviewed correction', async () => {
+  const f = await fixture(),
+    beforeWrites = writes;
+  const original = await getImport(f.batchId);
+  remote.delete(f.target.id);
+  const check = await sync.checkInvoice(f.scope);
+  const result = await sync.resolveInvoice(f.scope, check.version, 'edit');
+  assert.ok('recoveryBatchId' in result && typeof result.recoveryBatchId === 'string');
+  const batchId = result.recoveryBatchId;
+  let draft = await getImport(batchId);
+  assert.equal(draft.status, 'PREVIEW');
+  assert.equal(draft.recovery?.invoiceId, f.invoiceId);
+  assert.equal(draft.rows.length, 1);
+  assert.notEqual(draft.rows[0].status, 'DUPLICATE');
+  assert.equal((await stored(f)).status, 'RECOVERY_DRAFT');
+  assert.equal(writes, beforeWrites);
+  assert.equal((await getImport(f.batchId)).rows[0].recoveryBatchId, batchId);
+  await assert.rejects(worker.enqueue(f.invoiceId, actorId), { status: 409 });
+  await assert.rejects(submitImport(batchId, draft.version, [draft.rows[0].id], actorId), {
+    status: 422,
+  });
+  draft = await correctImportItem(
+    batchId,
+    draft.rows[0].id,
+    'item',
+    draft.version,
+    {
+      name: 'Service corrected by Finance',
+      quantity: 1,
+      unitPrice: 199000,
+      reason: 'Correct treatment detail before resend',
+    },
+    actorId,
+  );
+  draft = await markImportRowReviewed(batchId, draft.rows[0].id, draft.version, actorId);
+  assert.equal(writes, beforeWrites);
+  const queued = await submitImport(batchId, draft.version, [draft.rows[0].id], actorId);
+  assert.equal(queued.status, 'SUBMITTED');
+  assert.equal(writes, beforeWrites);
+  assert.match((await stored(f)).payload.description ?? '', /Service corrected by Finance/);
+  const [invoice] = await db.select().from(s.invoices).where(eq(s.invoices.id, f.invoiceId));
+  assert.equal(invoice.version, 2);
+  assert.equal(invoice.items[0].name, 'Service corrected by Finance');
+  const historical = await getImport(f.batchId);
+  assert.deepEqual(historical.rows[0].candidate, original.rows[0].candidate);
+  const [oldFile] = await db
+    .select()
+    .from(s.importFiles)
+    .where(eq(s.importFiles.id, original.files[0].id));
+  const [newFile] = await db
+    .select()
+    .from(s.importFiles)
+    .where(eq(s.importFiles.id, draft.files[0].id));
+  assert.equal(newFile.storedName, oldFile.storedName);
+  assert.equal(newFile.hash, oldFile.hash);
+  await worker.processOne();
+  assert.equal((await stored(f)).status, 'SUCCEEDED');
+  assert.equal(writes, beforeWrites + 1);
+  assert.notEqual((await stored(f)).targetId, f.target.id);
+});
+
+test('deleting a recovery preview cancels it and allows a new confirmed recovery without changing old sources', async () => {
+  const f = await fixture(),
+    beforeWrites = writes;
+  remote.delete(f.target.id);
+  const check = await sync.checkInvoice(f.scope);
+  const result = await sync.resolveInvoice(f.scope, check.version, 'edit');
+  assert.ok('recoveryBatchId' in result && typeof result.recoveryBatchId === 'string');
+  await deleteImport(result.recoveryBatchId, 1, actorId);
+  assert.equal((await stored(f)).status, 'SUCCEEDED');
+  assert.equal((await getImport(f.batchId)).rows[0].recoveryBatchId, null);
+  const nextCheck = await sync.checkInvoice(f.scope);
+  const next = await sync.resolveInvoice(f.scope, nextCheck.version, 'edit');
+  assert.ok('recoveryBatchId' in next);
+  assert.notEqual(next.recoveryBatchId, result.recoveryBatchId);
+  assert.equal(writes, beforeWrites);
+});
+
+test('a recreated invoice appearing while a recovery draft is edited prevents its submission', async () => {
+  const f = await fixture(),
+    beforeWrites = writes;
+  remote.delete(f.target.id);
+  const check = await sync.checkInvoice(f.scope);
+  const result = await sync.resolveInvoice(f.scope, check.version, 'edit');
+  assert.ok('recoveryBatchId' in result && typeof result.recoveryBatchId === 'string');
+  let draft = await getImport(result.recoveryBatchId);
+  draft = await markImportRowReviewed(draft.id, draft.rows[0].id, draft.version, actorId);
+  const replacement = { ...f.target, id: String(++serial) };
+  remote.set(replacement.id, replacement);
+  await assert.rejects(submitImport(draft.id, draft.version, [draft.rows[0].id], actorId), {
+    status: 409,
+  });
+  assert.equal((await getImport(draft.id)).status, 'PREVIEW');
+  assert.equal(writes, beforeWrites);
+});
+
+test('receipt Accurate Sync requires Finance access, exact versions, explicit resolution and safe filters', async () => {
+  const request = (path: string, role?: string, method = 'GET', body?: unknown) =>
+    nativeFetch(base + '/api' + path, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:3000',
+        ...(role && cookies[role] ? { Cookie: cookies[role] } : {}),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  const id = randomUUID(),
+    endpoint = `/receipts/${id}/accurate-sync`;
+  for (const path of [endpoint, endpoint + '/resolve']) {
+    assert.equal((await request(path, undefined, 'POST', {})).status, 401);
+    assert.equal((await request(path, 'viewer', 'POST', {})).status, 403);
+    assert.equal((await request(path, 'finance', 'POST', {})).status, 400);
+    assert.equal(
+      (await request(path, 'finance', 'POST', { version: 1, targetId: 'untrusted' })).status,
+      400,
+    );
+  }
+  assert.equal((await request(endpoint, 'finance', 'POST', { version: 1 })).status, 404);
+  assert.equal(
+    (
+      await request(endpoint + '/resolve', 'finance', 'POST', {
+        version: 1,
+        syncVersion: 1,
+        action: 'edit',
+        confirmed: false,
+      })
+    ).status,
+    400,
+  );
+  assert.equal((await request('/receipts/accurate-sync/targets', 'viewer')).status, 403);
+  assert.equal(
+    (await request('/receipts/accurate-sync/targets?from=invalid', 'finance')).status,
+    400,
+  );
+  const response = await request('/receipts/accurate-sync/targets?branch=missing', 'finance');
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), []);
 });

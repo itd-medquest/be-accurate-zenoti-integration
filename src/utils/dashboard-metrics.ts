@@ -62,6 +62,7 @@ export function invoiceDocument(group: DashboardInvoiceRow[], period: { from: st
     message = 'Nomor faktur memiliki beberapa identitas tersimpan. Periksa riwayat upload.';
   } else if (invoice?.syncStatus.startsWith('LOCAL_ONLY')) state = 'local';
   else if (invoice && !delivery) state = 'simulation';
+  else if (invoice?.syncStatus === 'RECOVERY_DRAFT') state = 'pending';
   else if (check && check.status !== 'MATCHED') {
     state = 'failed';
     message = check.message;

@@ -25,6 +25,8 @@ import {
 import { allocationAmounts, receiptMode } from './receipt-settlement.service.js';
 import { HttpError } from '../utils/http-error.js';
 import { isSimulationReceipt } from '../utils/receipt-mode.js';
+import * as receiptChecks from '../repositories/receipt-reconciliation.repository.js';
+import { missingReceiptIds } from '../utils/receipt-reconciliation.js';
 import {
   simulationReceiptBalance,
   simulationReceiptConnection,
@@ -38,7 +40,7 @@ import {
   type ReceiptVerification,
 } from '../types/receipt.types.js';
 
-function verifyInvoice(source: Source, target: ReceiptInvoice) {
+export function verifyReceiptInvoice(source: Source, target: ReceiptInvoice) {
   if (
     source.exception === 'REFUND' ||
     source.businessStatus === 'VOIDED' ||
@@ -66,7 +68,7 @@ export async function receiptBalance(row: Receipt) {
   if (profile.id !== row.databaseId || !source.targetId)
     throw new HttpError(409, 'Database koneksi berbeda dari tujuan faktur.');
   const invoice = await client.receiptInvoice(profile, source.targetId);
-  verifyInvoice(source, invoice);
+  verifyReceiptInvoice(source, invoice);
   return { outstanding: invoice.outstanding, checkedAt: new Date().toISOString() };
 }
 
@@ -143,7 +145,7 @@ async function preflight(row: Receipt) {
   )
     throw new HttpError(409, 'Kode akun Accurate berubah. Periksa mapping di Settings.');
   const invoice = await client.receiptInvoice(profile, source.targetId);
-  verifyInvoice(source, invoice);
+  verifyReceiptInvoice(source, invoice);
   if (account.currencyId !== invoice.currencyId || invoice.outstanding < row.grossAmount)
     throw new HttpError(
       422,
@@ -246,11 +248,20 @@ async function recheck(
   const mapping = row.mappingId && (await receipts.mapping(row.mappingId, tx));
   if (!mapping || mapping.version !== row.mappingVersion)
     throw new HttpError(409, 'Mapping berubah. Periksa ulang draft.');
-  if ((await receipts.unresolved(row.invoiceId, row.id, tx)).length)
+  if (await hasUnresolvedReceipt(row.invoiceId, row.id, tx))
     throw new HttpError(
       409,
       'Ada penerimaan lain untuk faktur ini yang masih diproses atau perlu direkonsiliasi.',
     );
+}
+async function hasUnresolvedReceipt(invoiceId: string, exceptId: string, tx: DbExecutor) {
+  const missing = missingReceiptIds(
+    await receipts.forInvoice(invoiceId, tx),
+    await receiptChecks.forInvoice(invoiceId, tx),
+  );
+  return (await receipts.unresolved(invoiceId, exceptId, tx)).some(
+    (stage) => !missing.has(stage.id),
+  );
 }
 const log = (action: string, row: Receipt, details: Record<string, unknown>, tx: DbExecutor) =>
   audits.create(
@@ -315,7 +326,7 @@ async function claim() {
       if (
         !row ||
         row.status !== 'QUEUED' ||
-        (await receipts.unresolved(row.invoiceId, row.id, tx)).length
+        (await hasUnresolvedReceipt(row.invoiceId, row.id, tx))
       )
         return;
       const [saved] = await receipts.update(
@@ -333,6 +344,8 @@ async function complete(row: Receipt, result: AccurateReceiptResult) {
     await receipts.lockInvoice(row.invoiceId, tx);
     const [current] = await receipts.lock(row.id, tx);
     if (!current || current.status === 'SUCCEEDED') return current && publicDraft(current);
+    if (current.version !== row.version)
+      throw new HttpError(409, 'Penerimaan berubah sejak pemeriksaan. Muat ulang hasil.');
     if (!current.attemptedAt || !current.payload || !current.verification)
       throw new HttpError(409, 'Identitas upaya pengiriman belum tersedia.');
     verifyAccurateReceipt(result, current.payload, current.verification);
@@ -365,7 +378,7 @@ async function complete(row: Receipt, result: AccurateReceiptResult) {
 }
 async function verifyBalance(row: Receipt, invoice: ReceiptInvoice) {
   const { source } = await draftSource(row);
-  verifyInvoice(source, invoice);
+  verifyReceiptInvoice(source, invoice);
   if (
     !row.verification ||
     invoice.customerId !== row.verification.customerId ||

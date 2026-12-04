@@ -1,35 +1,26 @@
+import {
+  observeInvoice as observe,
+  blockedInvoiceReceipts as blockedReceipts,
+  recheckInvoiceConnection as recheckConnection,
+} from './invoice-reconciliation-context.service.js';
 import { randomUUID } from 'node:crypto';
-import { deliveryFingerprint } from '../utils/invoice-reconciliation.js';
+import { createInvoiceRecovery } from './invoice-recovery.service.js';
+import { canCheckInvoiceDelivery, deliveryFingerprint } from '../utils/invoice-reconciliation.js';
 import * as repository from '../repositories/invoice-reconciliation.repository.js';
 import * as accurate from '../repositories/accurate.repository.js';
 import * as invoices from '../repositories/invoices.repository.js';
 import * as batches from '../repositories/import-batches.repository.js';
 import * as rows from '../repositories/import-rows.repository.js';
 import * as branches from '../repositories/branches.repository.js';
-import * as receipts from '../repositories/receipts.repository.js';
-import * as connections from '../repositories/integration-configs.repository.js';
 import * as targets from '../repositories/invoice-syncs.repository.js';
 import * as audits from '../repositories/audit-logs.repository.js';
 import { withTransaction, type DbExecutor } from '../repositories/unit-of-work.repository.js';
-import { accurateConnection, connectedAccurate } from './accurate-connection.service.js';
 import { lockActor } from './receipt-context.service.js';
-import { verifyInvoiceDelivery } from './accurate-delivery.service.js';
 import { enqueueWithTransaction, validateInvoice } from './sync.service.js';
 import { HttpError } from '../utils/http-error.js';
-import { isSimulationReceipt } from '../utils/receipt-mode.js';
 import type { InvoiceSyncObservation } from '../types/invoice-reconciliation.types.js';
 
-type Delivery = NonNullable<Awaited<ReturnType<typeof accurate.delivery>>>;
 type Scope = { batchId: string; rowId: string; version: number; actorId: string };
-
-// The original ID must be explicitly absent as well as the exact-number lookup empty.
-// Authentication, network, parsing and other vendor errors never prove absence.
-const missingInvoice = (error: unknown) =>
-  error instanceof HttpError &&
-  error.status === 422 &&
-  /^(Faktur Penjualan tidak tepat|Faktur Penjualan tidak ditemukan)[.!]?$/i.test(
-    error.message.trim(),
-  );
 
 async function lockedScope(scope: Scope, tx: DbExecutor) {
   await lockActor(scope.actorId, ['super_admin', 'finance'], tx);
@@ -56,102 +47,15 @@ async function lockedScope(scope: Scope, tx: DbExecutor) {
     invoice.branchId !== branch.id ||
     !delivery ||
     delivery.branchId !== branch.id ||
-    delivery.status !== 'SUCCEEDED' ||
-    !delivery.targetId ||
-    invoice.version !== delivery.sourceVersion ||
-    invoice.syncStatus !== 'SYNCED'
+    !canCheckInvoiceDelivery(invoice, delivery)
   )
     throw new HttpError(
       409,
-      'Sync hanya tersedia untuk faktur aktual yang sebelumnya berhasil dikirim dan tidak sedang diproses.',
+      'Sync hanya tersedia untuk faktur aktual yang berhasil, gagal, atau perlu diperiksa dan tidak sedang diproses.',
     );
   if ((await repository.activeJobs(invoice.id, tx)).length)
     throw new HttpError(409, 'Faktur masih diproses. Tunggu sebelum melakukan Sync.');
   return { invoice, delivery, check: await repository.find(invoice.id, tx) };
-}
-
-async function observe(delivery: Delivery) {
-  const prepared = await connectedAccurate(true, delivery.branchId);
-  if (prepared.profile.id !== delivery.databaseId)
-    throw new HttpError(409, 'Database koneksi berbeda dari tujuan faktur.');
-  const destination = await accurate.destination(delivery.branchId);
-  if (
-    !destination ||
-    destination.databaseId !== delivery.databaseId ||
-    destination.targetBranchId !== delivery.targetBranchId
-  )
-    throw new HttpError(409, 'Tujuan perusahaan berubah. Periksa konfigurasi sebelum Sync.');
-  const { client, profile } = prepared;
-  const candidate = await client.findInvoice(profile, delivery.requestedNumber);
-  let original;
-  try {
-    original = await client.invoiceDetail(profile, delivery.targetId!);
-  } catch (error) {
-    if (!missingInvoice(error)) throw error;
-  }
-  let observation: InvoiceSyncObservation;
-  if (original) {
-    try {
-      verifyInvoiceDelivery(delivery, original);
-      if (!candidate || candidate.id !== original.id)
-        throw new HttpError(
-          422,
-          'Hasil pencarian nomor dan ID faktur tidak konsisten. Periksa Accurate.',
-        );
-      observation = {
-        status: 'MATCHED',
-        target: original,
-        message: 'Faktur tersedia dan sesuai di Accurate.',
-      };
-    } catch (error) {
-      if (!(error instanceof HttpError)) throw error;
-      observation = { status: 'DIFFERENT', target: original, message: error.message };
-    }
-  } else if (candidate) {
-    try {
-      verifyInvoiceDelivery(delivery, candidate);
-      observation = {
-        status: 'RELINK_REQUIRED',
-        target: candidate,
-        message:
-          'Faktur ditemukan dengan ID baru. Konfirmasikan Hubungkan ulang agar penerimaan dapat memakai faktur ini.',
-      };
-    } catch (error) {
-      if (!(error instanceof HttpError)) throw error;
-      observation = { status: 'DIFFERENT', target: candidate, message: error.message };
-    }
-  } else
-    observation = {
-      status: 'MISSING',
-      target: null,
-      message: 'Faktur tidak ditemukan di Accurate. Anda dapat mengirim ulang setelah konfirmasi.',
-    };
-  return { ...prepared, observation };
-}
-
-async function blockedReceipts(invoiceId: string, tx: DbExecutor) {
-  return (await receipts.forInvoice(invoiceId, tx)).some(
-    (row) => !isSimulationReceipt(row) && (row.attemptedAt !== null || row.status !== 'DRAFT'),
-  );
-}
-
-async function recheckConnection(
-  delivery: Delivery,
-  prepared: { connectionId: string; fingerprint: string },
-  tx: DbExecutor,
-) {
-  await connections.lockById(prepared.connectionId, tx);
-  const connection = await accurateConnection(tx, delivery.branchId);
-  const destination = await accurate.destination(delivery.branchId, tx);
-  if (
-    !connection.enabled ||
-    connection.mode !== 'live' ||
-    connection.id !== prepared.connectionId ||
-    connection.fingerprint !== prepared.fingerprint ||
-    destination?.databaseId !== delivery.databaseId ||
-    destination.targetBranchId !== delivery.targetBranchId
-  )
-    throw new HttpError(409, 'Koneksi atau tujuan Accurate berubah. Jalankan Sync kembali.');
 }
 
 export async function checkInvoice(scope: Scope) {
@@ -217,7 +121,7 @@ export async function checkInvoice(scope: Scope) {
 export async function resolveInvoice(
   scope: Scope,
   syncVersion: number,
-  action: 'relink' | 'resubmit',
+  action: 'relink' | 'resubmit' | 'edit',
 ) {
   const expectedStatus = action === 'relink' ? 'RELINK_REQUIRED' : 'MISSING';
   const before = await withTransaction(async (tx) => {
@@ -260,7 +164,12 @@ export async function resolveInvoice(
         409,
         'Penerimaan berubah sejak pemeriksaan. Referensi faktur tidak diperbarui.',
       );
-    validateInvoice(current.invoice, false);
+    if (
+      action !== 'edit' ||
+      current.invoice.exception === 'REFUND' ||
+      current.invoice.businessStatus === 'VOIDED'
+    )
+      validateInvoice(current.invoice, false);
     const generation = current.check.generation;
     await repository.archive(
       {
@@ -277,7 +186,12 @@ export async function resolveInvoice(
       const target = prepared.observation.target!;
       await accurate.updateDelivery(
         current.invoice.id,
-        { targetId: target.id, targetNumber: target.number },
+        { status: 'SUCCEEDED', targetId: target.id, targetNumber: target.number },
+        tx,
+      );
+      await invoices.updateById(
+        { syncStatus: 'SYNCED', error: null, updatedAt: new Date() },
+        current.invoice.id,
         tx,
       );
       await targets.upsertTarget(
@@ -299,6 +213,49 @@ export async function resolveInvoice(
         },
         tx,
       );
+    } else if (action === 'edit') {
+      const recoveryBatchId = await createInvoiceRecovery(
+        current.invoice.id,
+        scope.batchId,
+        scope.rowId,
+        generation + 1,
+        current.invoice.version,
+        scope.actorId,
+        tx,
+      );
+      await accurate.updateDelivery(current.invoice.id, { status: 'RECOVERY_DRAFT' }, tx);
+      await invoices.updateById(
+        { syncStatus: 'RECOVERY_DRAFT', updatedAt: new Date() },
+        current.invoice.id,
+        tx,
+      );
+      const updated = await accurate.delivery(current.invoice.id, tx);
+      const result = {
+        invoiceId: current.invoice.id,
+        status: 'MISSING' as const,
+        message: 'Draft pemulihan dibuka. Edit dan selesaikan pemeriksaan sebelum mengirim ulang.',
+        target: null,
+        fingerprint: deliveryFingerprint(updated!),
+        version: syncVersion + 1,
+        generation: generation + 1,
+        checkedAt: new Date(),
+      };
+      await repository.save(result, tx);
+      await audits.create(
+        {
+          id: randomUUID(),
+          actorId: scope.actorId,
+          action: 'invoice.accurate.edit',
+          entityId: current.invoice.id,
+          details: {
+            recoveryBatchId,
+            generation: generation + 1,
+            oldTargetId: current.delivery.targetId,
+          },
+        },
+        tx,
+      );
+      return { ...result, recoveryBatchId };
     } else {
       // The previous attempt is archived before authorizing one new queued attempt.
       await accurate.updateDelivery(

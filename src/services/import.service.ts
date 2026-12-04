@@ -26,13 +26,15 @@ import type { importFiles } from '../db/schema/index.js';
 import type { ImportCandidate } from '../types/import.types.js';
 import { HttpError } from '../utils/http-error.js';
 import { simulationDeletionState } from './simulation-deletion.service.js';
+import * as invoiceRecovery from '../repositories/invoice-recovery.repository.js';
+import { submitInvoiceRecovery, cancelInvoiceRecovery } from './invoice-recovery.service.js';
 import { candidateErrors, candidateHash, emptyCandidate } from '../utils/import-validation.js';
 import { parseExcel } from '../utils/parsers/excel.js';
 import { parsePdf } from '../utils/parsers/pdf.js';
 import { enqueueWithTransaction } from './sync.service.js';
 import * as accurateRepository from '../repositories/accurate.repository.js';
 import * as invoiceChecks from '../repositories/invoice-reconciliation.repository.js';
-import { deliveryFingerprint } from '../utils/invoice-reconciliation.js';
+import { canCheckInvoiceDelivery, deliveryFingerprint } from '../utils/invoice-reconciliation.js';
 import { accurateConnection } from './accurate-connection.service.js';
 import {
   buildAccuratePayload,
@@ -356,6 +358,7 @@ export async function getImport(id: string) {
   if (!batch) throw new HttpError(404, 'Batch upload tidak ditemukan.');
   const storedFiles = await importFilesRepository.listPreview(id);
   const rows = await importRowsRepository.listPreview(id);
+  const recovery = await invoiceRecovery.forBatch(id);
   const activeFiles = new Set(rows.map((row) => row.fileId));
   const files = storedFiles.filter((file) => activeFiles.has(file.id));
   const preview = [];
@@ -373,7 +376,11 @@ export async function getImport(id: string) {
           batch.branchId,
         )
       : undefined;
-    if (!row.invoiceId && existing) {
+    if (
+      !row.invoiceId &&
+      existing &&
+      !(recovery?.status === 'DRAFT' && recovery.invoiceId === existing.id)
+    ) {
       status = existing.sourceHash === candidateHash(row.candidate) ? 'DUPLICATE' : 'CONFLICT';
       if (
         status === 'DUPLICATE' &&
@@ -390,12 +397,19 @@ export async function getImport(id: string) {
       delivery && check?.fingerprint === deliveryFingerprint(delivery) ? check : undefined;
     preview.push({
       ...row,
-      simulationDeletion: row.invoiceId && !delivery ? await simulationDeletionState(row.invoiceId) : null,
+      simulationDeletion:
+        row.invoiceId && !delivery ? await simulationDeletionState(row.invoiceId) : null,
+      recoveryBatchId: row.invoiceId
+        ? ((await invoiceRecovery.activeForInvoice(row.invoiceId))?.batchId ?? null)
+        : null,
       exceptionReview: exceptionReview(row.candidate),
       status,
       duplicateInvoiceId,
       errors: [
         ...reviewErrors(row.candidate),
+        ...(recovery?.status === 'DRAFT' && !row.candidate.accountingReviewedAt
+          ? ['Selesaikan pemeriksaan draft pemulihan sebelum mengirim ulang.']
+          : []),
         ...(connection.mode === 'live' && !row.invoiceId
           ? liveInvoiceErrors(row.candidate, destination)
           : []),
@@ -410,14 +424,13 @@ export async function getImport(id: string) {
             checkedAt: currentCheck.checkedAt,
             targetId: currentCheck.target?.id ?? null,
             canRelink:
-              delivery?.status === 'SUCCEEDED' && currentCheck.status === 'RELINK_REQUIRED',
-            canResubmit: delivery?.status === 'SUCCEEDED' && currentCheck.status === 'MISSING',
+              canCheckInvoiceDelivery(existing, delivery) &&
+              currentCheck.status === 'RELINK_REQUIRED',
+            canResubmit:
+              canCheckInvoiceDelivery(existing, delivery) && currentCheck.status === 'MISSING',
           }
         : null,
-      canSyncAccurate:
-        delivery?.status === 'SUCCEEDED' &&
-        !!delivery.targetId &&
-        existing?.syncStatus === 'SYNCED',
+      canSyncAccurate: canCheckInvoiceDelivery(existing, delivery),
       delivery: row.invoiceId
         ? await accurateRepository.delivery(row.invoiceId).then((delivery) =>
             delivery
@@ -440,7 +453,20 @@ export async function getImport(id: string) {
           ? 'local'
           : 'simulation'
       : connection.mode;
-  return { ...batch, files, rows: preview, mode, accurateDestination: destination };
+  return {
+    ...batch,
+    files,
+    rows: preview,
+    mode,
+    accurateDestination: destination,
+    recovery: recovery
+      ? {
+          invoiceId: recovery.invoiceId,
+          originBatchId: recovery.originBatchId,
+          status: recovery.status,
+        }
+      : null,
+  };
 }
 export async function reviewRow(
   batchId: string,
@@ -491,6 +517,10 @@ export async function submitImport(
   ids: string[],
   actorId: string,
 ) {
+  if (await invoiceRecovery.forBatch(batchId)) {
+    await submitInvoiceRecovery(batchId, version, ids, actorId, reviewErrors);
+    return getImport(batchId);
+  }
   await withTransaction(async (tx) => {
     const [batch] = await importBatchesRepository.lockById(batchId, tx);
     if (!batch) throw new HttpError(404, 'Batch tidak ditemukan.');
@@ -701,6 +731,7 @@ export async function deleteImport(batchId: string, version: number, actorId: st
       throw new HttpError(409, 'Riwayat berubah. Muat ulang sebelum menghapus.');
     if (batch.status !== 'PREVIEW')
       throw new HttpError(409, 'Hanya batch Preview yang dapat dihapus sebelum submit.');
+    await cancelInvoiceRecovery(batchId, actorId, tx);
     await importBatchesRepository.updateById(
       { status: 'DELETED', version: batch.version + 1 },
       batchId,
@@ -1251,6 +1282,7 @@ export async function deleteImportFile(
     await importRowsRepository.updateByFile({ status: 'DELETED' }, batchId, fileId, tx);
     const [remaining] = await importRowsRepository.countActive(batchId, tx);
     empty = remaining.count === 0;
+    if (empty) await cancelInvoiceRecovery(batchId, actorId, tx);
     await importBatchesRepository.updateById(
       { status: empty ? 'DELETED' : 'PREVIEW', version: batch.version + 1 },
       batchId,

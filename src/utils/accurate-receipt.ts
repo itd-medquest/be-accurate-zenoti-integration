@@ -68,7 +68,7 @@ export function readReceiptInvoice(value: unknown) {
 }
 export type ReceiptInvoice = ReturnType<typeof readReceiptInvoice>;
 
-export function readAccurateReceipt(value: unknown) {
+export function readAccurateReceipt(value: unknown, allowEmptyDescription = false) {
   try {
     const row = object(value),
       bank = object(row.bank),
@@ -96,7 +96,7 @@ export function readAccurateReceipt(value: unknown) {
       currencyCode: text(currency.code ?? row.currencyCode),
       date: receiptDate(required(row.transDate)),
       method: required(row.paymentMethod),
-      description: required(row.description),
+      description: allowEmptyDescription ? text(row.description) : required(row.description),
       net: amount(row.chequeAmount),
       totalPayment: amount(row.totalPayment),
       totalDiscount: amount(row.totalDiscount),
