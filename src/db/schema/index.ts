@@ -10,6 +10,7 @@ export * from './sync.schema.js';
 export * from './receipts.schema.js';
 export * from './locks.schema.js';
 export * from './recovery.schema.js';
+export * from './access.schema.js';
 import type { branches } from './branches.schema.js';
 import type { invoices } from './invoices.schema.js';
 export type Invoice = typeof invoices.$inferSelect;

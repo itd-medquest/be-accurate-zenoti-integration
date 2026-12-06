@@ -1,3 +1,4 @@
+import { lockActorAccess } from './access.service.js';
 import { randomUUID } from 'node:crypto';
 import { type Invoice } from '../db/schema/index.js';
 import * as auditLogsRepository from '../repositories/audit-logs.repository.js';
@@ -27,6 +28,7 @@ export async function enqueueWithTransaction(
   invoiceId: string,
   actorId: string,
 ) {
+  await lockActorAccess(actorId, 'recap.imports', tx);
   const [invoice] = await invoicesRepository.lockById(invoiceId, tx);
   if (!invoice) throw new HttpError(404, 'Invoice tidak ditemukan.');
   if (invoice.syncStatus === 'RECOVERY_DRAFT')
@@ -96,6 +98,13 @@ export async function processOne() {
   });
   if (!job) return false;
   try {
+    const actorId = job.actorId;
+    if (!actorId)
+      throw new HttpError(
+        403,
+        'Pengirim transaksi tidak tersedia. Minta pengguna berwenang mengirim ulang.',
+      );
+    await withTransaction((tx) => lockActorAccess(actorId, 'recap.imports', tx));
     const invoice = await invoicesRepository.findById(job.invoiceId);
     if (!invoice) throw new Error('Invoice tidak ditemukan.');
     const delivery = await accurateRepository.delivery(invoice.id);
@@ -106,7 +115,7 @@ export async function processOne() {
     if (!connection?.enabled) throw new HttpError(400, 'Koneksi Accurate dinonaktifkan.');
     // Jobs without a persisted live payload remain simulations even after the mode changes.
     if (delivery) {
-      const target = await deliverInvoice(invoice, delivery);
+      const target = await deliverInvoice(invoice, delivery, actorId);
       await withTransaction(async (tx) => {
         await accurateRepository.updateDelivery(
           invoice.id,

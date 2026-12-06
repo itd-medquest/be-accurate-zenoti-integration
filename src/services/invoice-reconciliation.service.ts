@@ -23,7 +23,7 @@ import type { InvoiceSyncObservation } from '../types/invoice-reconciliation.typ
 type Scope = { batchId: string; rowId: string; version: number; actorId: string };
 
 async function lockedScope(scope: Scope, tx: DbExecutor) {
-  await lockActor(scope.actorId, ['super_admin', 'finance'], tx);
+  await lockActor(scope.actorId, 'recap.imports', tx);
   const batch = await batches.findById(scope.batchId, tx);
   if (!batch) throw new HttpError(404, 'Batch tidak ditemukan.');
   const [branch] = await branches.lockById(batch.branchId, tx);

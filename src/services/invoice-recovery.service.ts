@@ -80,7 +80,7 @@ export async function submitInvoiceRecovery(
       'Faktur ditemukan atau berubah di Accurate. Draft tidak dikirim. Batalkan draft pemulihan, lalu jalankan Sync pada batch sebelumnya.',
     );
   await withTransaction(async (tx) => {
-    await lockActor(actorId, ['super_admin', 'finance'], tx);
+    await lockActor(actorId, 'recap.imports', tx);
     const [batch] = await batches.lockById(batchId, tx);
     if (!batch || batch.status !== 'PREVIEW' || batch.version !== version)
       throw new HttpError(409, 'Draft berubah. Muat ulang sebelum mengirim.');

@@ -43,6 +43,13 @@
       "when": 1796358091663,
       "tag": "0005_receipt_sync_recovery",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "5",
+      "when": 1796562173408,
+      "tag": "0006_user_workspace_access",
+      "breakpoints": true
     }
   ]
 }

@@ -278,7 +278,7 @@ test('timeout enters review; retry looks up previously saved draft and avoids du
     .where(eq(simulatedDrafts.reference, 'zenoti-9'));
   assert.equal(rows.length, 1);
 });
-test('unmapped item fails; admin correction allows safe retry', async () => {
+test('unmapped item fails; invoice-menu access permits correction and safe retry', async () => {
   await enqueue('invoice-6', 'finance');
   await processOne();
   assert.equal(
@@ -286,11 +286,11 @@ test('unmapped item fails; admin correction allows safe retry', async () => {
     'FAILED',
   );
   assert.equal(
-    (await request('/invoices/invoice-6/resolve-mapping', 'finance', 'POST')).status,
+    (await request('/invoices/invoice-6/resolve-mapping', 'viewer', 'POST')).status,
     403,
   );
   assert.equal(
-    (await request('/invoices/invoice-6/resolve-mapping', 'super_admin', 'POST')).status,
+    (await request('/invoices/invoice-6/resolve-mapping', 'finance', 'POST')).status,
     200,
   );
   await enqueue('invoice-6', 'finance');
@@ -347,7 +347,7 @@ test('dashboard excludes unrelated demo invoices and retains branch filters', as
     (await (await request('/dashboard?branch=missing', 'viewer')).json()).summary.total,
     0,
   );
-  assert.equal((await request('/invoices?status=INVALID', 'viewer')).status, 400);
+  assert.equal((await request('/invoices?status=INVALID', 'finance')).status, 400);
 });
 test('secrets are encrypted, masked, and never returned; disabled integration blocks enqueue', async () => {
   const secret = 'sensitive-api-secret';

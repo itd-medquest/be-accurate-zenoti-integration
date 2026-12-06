@@ -1,3 +1,4 @@
+import { lockActorAccess } from './access.service.js';
 import {
   exceptionFingerprint,
   hasCurrentReviewException,
@@ -188,6 +189,7 @@ export async function createImport(
         for (const c of record.rows)
           c.errors.push('Batch memuat beberapa Center Code. Pisahkan upload per cabang.');
     await withTransaction(async (tx) => {
+      await lockActorAccess(actorId, 'recap.imports', tx);
       const [currentBranch] = await branchesRepository.lockById(branchId, tx);
       if (!currentBranch?.active)
         throw new HttpError(
@@ -279,6 +281,7 @@ export async function reparseImportFile(
   });
   if (!candidates.length) throw new HttpError(422, 'Tidak ada receipt yang terbaca.');
   await withTransaction(async (tx) => {
+    await lockActorAccess(actorId, 'recap.imports', tx);
     const [batch] = await importBatchesRepository.lockById(batchId, tx);
     if (!batch || batch.status !== 'PREVIEW' || batch.version !== version)
       throw new HttpError(409, 'Draft berubah selama pembacaan. Muat ulang.');
@@ -476,6 +479,7 @@ export async function reviewRow(
   actorId: string,
 ) {
   await withTransaction(async (tx) => {
+    await lockActorAccess(actorId, 'recap.imports', tx);
     const [batch] = await importBatchesRepository.lockById(batchId, tx);
     if (!batch) throw new HttpError(404, 'Batch tidak ditemukan.');
     if (batch.status !== 'PREVIEW')
@@ -522,6 +526,7 @@ export async function submitImport(
     return getImport(batchId);
   }
   await withTransaction(async (tx) => {
+    await lockActorAccess(actorId, 'recap.imports', tx);
     const [batch] = await importBatchesRepository.lockById(batchId, tx);
     if (!batch) throw new HttpError(404, 'Batch tidak ditemukan.');
     if (batch.status === 'SUBMITTED') return;
@@ -725,6 +730,7 @@ export async function submitImport(
 
 export async function deleteImport(batchId: string, version: number, actorId: string) {
   await withTransaction(async (tx) => {
+    await lockActorAccess(actorId, 'recap.imports', tx);
     const [batch] = await importBatchesRepository.lockById(batchId, tx);
     if (!batch) throw new HttpError(404, 'Batch tidak ditemukan.');
     if (batch.version !== version)
@@ -768,6 +774,7 @@ export async function reviewPackage(
   actorId: string,
 ) {
   await withTransaction(async (tx) => {
+    await lockActorAccess(actorId, 'recap.imports', tx);
     const [batch] = await importBatchesRepository.lockById(batchId, tx);
     if (!batch) throw new HttpError(404, 'Batch tidak ditemukan.');
     if (batch.status !== 'PREVIEW' || batch.version !== version)
@@ -887,6 +894,7 @@ export async function addImportItem(
     ? await resolveImportMaster(batchId, version, 'item', input.accurateMasterId)
     : undefined;
   await withTransaction(async (tx) => {
+    await lockActorAccess(actorId, 'recap.imports', tx);
     const [batch] = await importBatchesRepository.lockById(batchId, tx);
     if (!batch) throw new HttpError(404, 'Batch tidak ditemukan.');
     if (batch.status !== 'PREVIEW' || batch.version !== version)
@@ -1035,6 +1043,7 @@ export async function deleteImportItem(
   actorId: string,
 ) {
   await withTransaction(async (tx) => {
+    await lockActorAccess(actorId, 'recap.imports', tx);
     const [batch] = await importBatchesRepository.lockById(batchId, tx);
     if (!batch) throw new HttpError(404, 'Batch tidak ditemukan.');
     if (batch.status !== 'PREVIEW' || batch.version !== version)
@@ -1105,6 +1114,7 @@ export async function correctImportItem(
   actorId: string,
 ) {
   await withTransaction(async (tx) => {
+    await lockActorAccess(actorId, 'recap.imports', tx);
     const [batch] = await importBatchesRepository.lockById(batchId, tx);
     if (!batch) throw new HttpError(404, 'Batch tidak ditemukan.');
     if (batch.status !== 'PREVIEW' || batch.version !== version)
@@ -1187,6 +1197,7 @@ export async function markImportRowReviewed(
   exceptionReason?: string,
 ) {
   await withTransaction(async (tx) => {
+    await lockActorAccess(actorId, 'recap.imports', tx);
     const [batch] = await importBatchesRepository.lockById(batchId, tx);
     if (!batch || batch.status !== 'PREVIEW' || batch.version !== version)
       throw new HttpError(409, 'Preview berubah atau tidak dapat diperiksa. Muat ulang.');
@@ -1270,6 +1281,7 @@ export async function deleteImportFile(
 ) {
   let empty = false;
   await withTransaction(async (tx) => {
+    await lockActorAccess(actorId, 'recap.imports', tx);
     const [batch] = await importBatchesRepository.lockById(batchId, tx);
     if (!batch) throw new HttpError(404, 'Batch tidak ditemukan.');
     if (batch.status !== 'PREVIEW')
