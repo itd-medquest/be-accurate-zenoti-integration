@@ -94,7 +94,7 @@ npm start
 
 Untuk worker terpisah, set `RUN_WORKER=false` pada API dan jalankan `node dist/worker-entry.js` dengan database serta secret yang sama. Jangan sekaligus mengaktifkan worker internal API jika yang diinginkan satu proses worker tersendiri.
 
-Pada frontend, isi `NEXT_PUBLIC_API_URL` dengan URL publik backend **sebelum build**, lalu jalankan `npm ci --include=dev`, `npm run build`, dan `npm start` sesuai [README frontend](https://github.com/itd-medquest/accurate-zenoti-integration). Perubahan alamat API membutuhkan build frontend baru.
+Pada frontend, isi `NEXT_PUBLIC_API_URL` dengan URL publik backend **sebelum build**, lalu jalankan `npm ci --include=dev`, `npm run build`, dan `npm start` sesuai [README frontend](https://github.com/itd-medquest/intgrte-medquest-frontend). Perubahan alamat API membutuhkan build frontend baru.
 
 Periksa `GET /api/health`: hasil yang diharapkan HTTP 200 dengan `status: "ok"` dan `queue: "mysql"`. Login memakai Super Admin langkah 3. Perusahaan **PT. MMI** harus tersedia; riwayat Faktur dan Penerimaan Penjualan masih kosong.
 

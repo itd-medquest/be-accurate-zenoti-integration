@@ -28,12 +28,12 @@ Super Admin and Finance can create customers when a search returns no results du
 - Node.js **22.16 or later** and npm.
 - MySQL 8.4 LTS (InnoDB); Docker Compose provides MySQL 8.4.13 for local development.
 
-Related frontend: [accurate-zenoti-integration](https://github.com/itd-medquest/accurate-zenoti-integration). Clone the repositories into sibling folders named `frontend` and `backend` when running frontend integration tests.
+Related frontend: [intgrte-medquest-frontend](https://github.com/itd-medquest/intgrte-medquest-frontend). Clone the repositories into sibling folders named `frontend` and `backend` when running frontend integration tests.
 
 ## Local Setup with MySQL
 
 ```powershell
-git clone https://github.com/itd-medquest/be-accurate-zenoti-integration.git backend
+git clone https://github.com/itd-medquest/intgrte-medquest-backend.git backend
 cd backend
 npm ci
 Copy-Item .env.example .env
